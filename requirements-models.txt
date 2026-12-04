@@ -1,0 +1,5 @@
+# Optional vector store. Ollama runs separately and provides bge-m3 + Qwen.
+chromadb>=1,<2
+# Install the PaddlePaddle runtime for your hardware from its official install guide,
+# then install PaddleOCR. This is intentionally separate from the lightweight MVP.
+paddleocr>=3,<4
