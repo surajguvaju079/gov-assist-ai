@@ -26,6 +26,8 @@ Registration always creates a USER role. Promote a registered account locally wi
 | GET /auth/me | Signed in | Current account |
 | POST /auth/logout | Public | Revoke current session and clear cookie |
 | GET /documents | Public / admin | Citizens see searchable PDFs; admins also see processing/error/OCR states |
+| GET /documents/{id} | Same visibility as PDF | Document provenance and page/passage summaries |
+| GET /documents/{id}/pages/{number} | Same visibility as PDF | Indexed page snapshot and ordered passages |
 | POST /documents | Admin | Multipart title, department, source_url, language, file; starts indexing |
 | POST /documents/{id}/reindex | Admin | Retry processing / regenerate embeddings |
 | DELETE /documents/{id} | Admin | Remove chunks, vector entries and file |
@@ -85,3 +87,21 @@ The last command runs a real embedding and a short synthetic cited-answer check.
 Configuration is validated on API startup. Unknown backend modes, Chroma without embeddings, invalid model-service URLs and invalid request timeouts fail explicitly. Inference responses have a size limit. Embedding vectors must have consistent dimensions, finite non-boolean values, and nonzero magnitude. `OLLAMA_KEEP_ALIVE=0` is applied to inference calls by default.
 
 The root `compose.rag.yml` overlay adds CPU Ollama and a model-setup service to the existing PostgreSQL/API configuration. The baseline Compose file remains keyless. See the workspace README for commands.
+
+## Page-level evidence inspection
+
+`GET /documents/{id}` returns document provenance (including the original PDF's SHA-256), page count, a `snapshot_available` flag and page summaries: page position, `indexed` / `needs_ocr` / `not_recorded` state, passage count and indexing timestamp.
+
+`GET /documents/{id}/pages/{number}` returns the normalized full page text saved by the indexing run and ordered `{id, position, content}` passages. These IDs are the same IDs returned in query citations. Invalid page numbers return 404. The endpoints never rerun OCR or re-extract the PDF during review, so evidence inspection reflects the stored index.
+
+The additive `document_pages` table is initialized by `create_all`; existing tables are unchanged. On reindex, page snapshots and chunks are replaced in the same SQL transaction. If processing fails, previous snapshots remain available to administrators, while the failed document is hidden from public detail/page/file routes. Deletion removes page rows along with chunks and the document. This additive table creation is not a substitute for a versioned migration strategy for future schema changes.
+
+Older documents can have chunks without page snapshots. Their pages return `not_recorded`, `text: null`, and the available passages, rather than pretending a full page reconstruction is exact. Reindex populates the snapshots.
+
+## CPU OCR compatibility and memory limits
+
+The tested local CPU configuration uses `OCR_MODEL_VERSION=PP-OCRv5`, `OCR_DEVICE=cpu`, `OCR_ENABLE_MKLDNN=false`, `OCR_CPU_THREADS=2`, and `OCR_DET_MAX_SIDE=960`. The factory passes the acceleration setting to PaddleOCR itself; a Paddle-level environment flag alone does not select PaddleX's inference backend. Disabling MKL-DNN avoids the reproduced PaddlePaddle 3.3.0 oneDNN/PIR conversion crash.
+
+Detection uses a maximum-side resize limit and recognition processes one crop per batch. This avoids the reproduced ~10 GB allocation on an A4 scanned page. Lower `OCR_DET_MAX_SIDE` to 640 if memory remains constrained; reduced resolution can reduce recognition quality. Restart after configuration changes. OCR remains local; downloaded models are reused from the local PaddleX cache.
+
+Processing failures now log their traceback in the AI server and return a user-safe OCR-specific message for acceleration errors, missing dependencies, inference failures and insufficient memory. Provider exception contents are not exposed in the document's public status text.

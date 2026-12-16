@@ -8,11 +8,11 @@ from unittest.mock import patch
 sandbox = tempfile.TemporaryDirectory(prefix='govassist-test-')
 os.environ.update(DATA_DIR=sandbox.name,DATABASE_URL=f'sqlite:///{sandbox.name}/test.db',EMBEDDING_BACKEND='lexical',GENERATION_BACKEND='extractive',OCR_BACKEND='disabled')
 from fastapi.testclient import TestClient
-from pypdf import PdfWriter
+from pypdf import PdfWriter, PdfReader
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
 from sqlalchemy import select
 from govassist.main import app
-from govassist.database import SessionLocal, User
+from govassist.database import SessionLocal, User, DocumentPage
 from govassist.pipeline import chunk_text, answer, tokens
 from govassist.runtime import RuntimeUnavailable
 
@@ -80,6 +80,11 @@ class Workflow(unittest.TestCase):
         result=self.upload(output.getvalue()); self.assertEqual(result.status_code,202); id=result.json()['id']
         doc=next(d for d in self.admin.get('/documents').json() if d['id']==id)
         self.assertEqual(doc['status'],'needs_ocr'); self.assertEqual(doc['chunk_count'],0)
+        self.assertEqual(self.client.get(f'/documents/{id}').status_code,404)
+        self.assertEqual(self.client.get(f'/documents/{id}/pages/1').status_code,404)
+        page=self.admin.get(f'/documents/{id}/pages/1').json()
+        self.assertEqual(page['state'],'needs_ocr'); self.assertEqual(page['passages'],[])
+        self.assertEqual(self.admin.get(f'/documents/{id}').json()['pages'][0]['state'],'needs_ocr')
         self.assertFalse(any(d['id']==id for d in self.client.get('/documents').json()))
         self.assertEqual(self.client.get(f'/documents/{id}/file').status_code,404)
         self.assertEqual(self.admin.delete(f'/documents/{id}').status_code,204)
@@ -95,6 +100,60 @@ class Workflow(unittest.TestCase):
             with patch('govassist.pipeline.ollama',return_value={'message':{'content':'Unsupported [99]'}}): self.assertEqual(answer('passport','en',evidence,'semantic')['mode'],'extractive')
             with patch('govassist.pipeline.ollama',return_value={'message':{'content':'Keep the application PDF [1].'}}): self.assertEqual(answer('passport','en',evidence,'semantic')['mode'],'rag')
         self.assertIn('राहदानी',tokens('passport'))
+    def test_partial_document_exposes_ocr_page_without_invented_text(self):
+        reader=PdfReader(io.BytesIO(self.pdf)); writer=PdfWriter()
+        writer.add_page(reader.pages[1]); writer.add_blank_page(width=400,height=500)
+        output=io.BytesIO(); writer.write(output)
+        result=self.upload(output.getvalue()); self.assertEqual(result.status_code,202)
+        id=result.json()['id']
+        try:
+            detail=self.client.get(f'/documents/{id}').json()
+            self.assertEqual(detail['status'],'partial_ocr')
+            self.assertEqual([p['state'] for p in detail['pages']],['indexed','needs_ocr'])
+            page=self.client.get(f'/documents/{id}/pages/2').json()
+            self.assertEqual(page['text'],''); self.assertEqual(page['passages'],[])
+            self.assertEqual(page['state'],'needs_ocr')
+        finally: self.admin.delete(f'/documents/{id}')
+
+    def test_document_page_review_matches_indexed_citation(self):
+        import hashlib
+        detail=self.client.get(f'/documents/{self.id}')
+        self.assertEqual(detail.status_code,200)
+        self.assertEqual(detail.json()['sha256'],hashlib.sha256(self.pdf).hexdigest())
+        self.assertTrue(detail.json()['snapshot_available'])
+        self.assertEqual([p['page'] for p in detail.json()['pages']],[1,2])
+        evidence=self.client.post('/search',json={'question':'passport'}).json()['results'][0]
+        page=self.client.get(f'/documents/{self.id}/pages/2').json()
+        self.assertEqual(page['state'],'indexed')
+        self.assertIn('passport',page['text'])
+        self.assertIn(evidence['chunk_id'],[p['id'] for p in page['passages']])
+        for number in [0,-1,3]: self.assertEqual(self.client.get(f'/documents/{self.id}/pages/{number}').status_code,404)
+        self.assertEqual(self.client.get('/documents/missing/pages/1').status_code,404)
+
+    def test_legacy_page_review_and_reindex_snapshot(self):
+        with SessionLocal() as db:
+            from sqlalchemy import delete
+            db.execute(delete(DocumentPage).where(DocumentPage.document_id==self.id)); db.commit()
+        try:
+            self.assertFalse(self.client.get(f'/documents/{self.id}').json()['snapshot_available'])
+            page=self.client.get(f'/documents/{self.id}/pages/2').json()
+            self.assertEqual(page['state'],'not_recorded'); self.assertIsNone(page['text'])
+            self.assertTrue(page['passages'])
+        finally: self.admin.post(f'/documents/{self.id}/reindex')
+        self.assertTrue(self.client.get(f'/documents/{self.id}').json()['snapshot_available'])
+        with SessionLocal() as db:
+            self.assertEqual(len(list(db.scalars(select(DocumentPage).where(DocumentPage.document_id==self.id)))),2)
+
+    def test_failed_reindex_keeps_previous_snapshot_for_admin(self):
+        before=self.admin.get(f'/documents/{self.id}/pages/2').json()
+        with patch('govassist.pipeline.extract_pdf',side_effect=ValueError('invalid PDF')):
+            self.admin.post(f'/documents/{self.id}/reindex')
+        try:
+            self.assertEqual(self.client.get(f'/documents/{self.id}').status_code,404)
+            self.assertEqual(self.client.get(f'/documents/{self.id}/pages/2').status_code,404)
+            self.assertEqual(self.admin.get(f'/documents/{self.id}/pages/2').json(),before)
+        finally: self.admin.post(f'/documents/{self.id}/reindex')
+
     def test_readiness_detects_missing_embeddings(self):
         self.assertEqual(self.client.get('/readiness').status_code, 200)
         with patch.dict(os.environ, {'EMBEDDING_BACKEND':'ollama'}):
@@ -129,6 +188,40 @@ class Workflow(unittest.TestCase):
                     self.assertEqual(self.client.post('/search',json={'question':'passport'}).status_code,503)
             for chunk in chunks: chunk.embedding=None; chunk.embedding_model=None
             db.commit()
+    def test_ocr_cpu_configuration_avoids_onednn_regression(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        from govassist.pipeline import ocr_engine
+        constructor=MagicMock()
+        ocr_engine.cache_clear()
+        try:
+            with patch.dict(sys.modules,{'paddleocr':SimpleNamespace(PaddleOCR=constructor)}), patch.dict(os.environ,{'OCR_ENABLE_MKLDNN':'false','OCR_DEVICE':'cpu','OCR_MODEL_VERSION':'PP-OCRv5','OCR_CPU_THREADS':'2'}):
+                ocr_engine()
+                self.assertFalse(constructor.call_args.kwargs['enable_mkldnn'])
+                self.assertEqual(constructor.call_args.kwargs['device'],'cpu')
+                self.assertEqual(constructor.call_args.kwargs['ocr_version'],'PP-OCRv5')
+                self.assertEqual(constructor.call_args.kwargs['cpu_threads'],2)
+                self.assertEqual(constructor.call_args.kwargs['text_det_limit_side_len'],960)
+                self.assertEqual(constructor.call_args.kwargs['text_det_limit_type'],'max')
+                self.assertEqual(constructor.call_args.kwargs['text_recognition_batch_size'],1)
+        finally: ocr_engine.cache_clear()
+
+    def test_ocr_failure_detail_is_actionable_and_redacted(self):
+        writer=PdfWriter();writer.add_blank_page(width=401,height=501)
+        output=io.BytesIO();writer.write(output)
+        with patch.dict(os.environ,{'OCR_BACKEND':'paddle'}), patch('govassist.pipeline.ocr_engine') as engine:
+            engine.return_value.predict.side_effect=NotImplementedError('onednn ConvertPirAttribute2RuntimeAttribute private-provider-detail')
+            with self.assertLogs('govassist.pipeline',level='ERROR'):
+                response=self.upload(output.getvalue())
+        id=response.json()['id']
+        try:
+            doc=self.admin.get(f'/documents/{id}').json()
+            self.assertEqual(doc['status'],'failed')
+            self.assertIn('OCR_ENABLE_MKLDNN=false',doc['detail'])
+            self.assertNotIn('private-provider-detail',doc['detail'])
+        finally: self.admin.delete(f'/documents/{id}')
+
     def test_ocr_adapter_preserves_page_position(self):
         from pathlib import Path
         from govassist.pipeline import extract_pdf
@@ -147,4 +240,6 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.admin.delete(f'/documents/{id}').status_code,204)
         self.assertFalse(any(r['document_id']==id for r in self.client.post('/search',json={'question':'agriculture'}).json()['results']))
         self.assertEqual(self.client.get(f'/documents/{id}/file').status_code,404)
+        self.assertEqual(self.client.get(f'/documents/{id}/pages/2').status_code,404)
+        with SessionLocal() as db: self.assertIsNone(db.get(DocumentPage,(id,2)))
 if __name__=='__main__': unittest.main()

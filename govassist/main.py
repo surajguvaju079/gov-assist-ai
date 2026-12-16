@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from .database import DATA_DIR, Chunk, Document, LoginSession, QueryRecord, SessionLocal, User, get_db, init_db
+from .database import DATA_DIR, Chunk, Document, DocumentPage, LoginSession, QueryRecord, SessionLocal, User, get_db, init_db
 from .security import COOKIE, create_session, digest, hash_password, optional_user, public_user, require_admin, require_user, verify_password
 from .pipeline import answer, index_document, retrieve, setting, EMBEDDING_MODEL
 from .runtime import runtime_readiness, validate_configuration
@@ -207,15 +207,47 @@ def remove_document(document_id: str,user: User = Depends(require_admin),db: Ses
             from .pipeline import chroma_collection
             try: chroma_collection().delete(where={'document_id':document_id})
             except Exception: raise HTTPException(503,'Vector storage unavailable. Retry deletion later.')
+        db.execute(delete(DocumentPage).where(DocumentPage.document_id == document_id))
         db.execute(delete(Chunk).where(Chunk.document_id == document_id))
         db.delete(document)
         db.commit()
         (DATA_DIR/'documents'/f'{document_id}.pdf').unlink(missing_ok=True)
 
+def visible_document(db, document_id, user):
+    document = db.get(Document, document_id)
+    if not document or (document.status not in ('ready', 'partial_ocr') and (not user or user.role != 'ADMIN')):
+        raise HTTPException(404, 'Document not found.')
+    return document
+
+@app.get('/documents/{document_id}')
+def document_detail(document_id: str, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    document = visible_document(db, document_id, user)
+    snapshots = {page.page: page for page in db.scalars(select(DocumentPage).where(DocumentPage.document_id == document.id))}
+    counts = dict(db.execute(select(Chunk.page, func.count(Chunk.id)).where(Chunk.document_id == document.id).group_by(Chunk.page)).all())
+    pages = []
+    for number in range(1, document.page_count + 1):
+        snapshot = snapshots.get(number)
+        pages.append({'page': number, 'state': ('needs_ocr' if snapshot.needs_ocr else 'indexed') if snapshot else 'not_recorded',
+                      'passage_count': counts.get(number, 0), 'indexed_at': snapshot.indexed_at if snapshot else None})
+    return {**document_json(document), 'sha256': document.sha256, 'pages': pages,
+            'snapshot_available': len(snapshots) == document.page_count and document.page_count > 0}
+
+@app.get('/documents/{document_id}/pages/{page_number}')
+def document_page(document_id: str, page_number: int, user: User | None = Depends(optional_user), db: Session = Depends(get_db)):
+    document = visible_document(db, document_id, user)
+    if page_number < 1 or page_number > document.page_count:
+        raise HTTPException(404, 'Page not found.')
+    snapshot = db.get(DocumentPage, (document.id, page_number))
+    chunks = db.scalars(select(Chunk).where(Chunk.document_id == document.id, Chunk.page == page_number).order_by(Chunk.position))
+    return {'document_id': document.id, 'page': page_number,
+            'text': snapshot.content if snapshot else None,
+            'state': ('needs_ocr' if snapshot.needs_ocr else 'indexed') if snapshot else 'not_recorded',
+            'indexed_at': snapshot.indexed_at if snapshot else None,
+            'passages': [{'id': c.id, 'position': c.position, 'content': c.content} for c in chunks]}
+
 @app.get('/documents/{document_id}/file')
 def document_file(document_id: str,user: User | None = Depends(optional_user),db: Session = Depends(get_db)):
-    document = db.get(Document,document_id)
-    if not document or (document.status not in ('ready','partial_ocr') and (not user or user.role != 'ADMIN')): raise HTTPException(404,'Document not found.')
+    document = visible_document(db, document_id, user)
     path = DATA_DIR/'documents'/f'{document.id}.pdf'
     if not path.is_file(): raise HTTPException(404,'Document file unavailable.')
     return FileResponse(path,media_type='application/pdf',filename='government-document.pdf',content_disposition_type='inline')

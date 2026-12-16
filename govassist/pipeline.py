@@ -1,5 +1,6 @@
 """Page-preserving PDF extraction and configurable local model adapters."""
 import json
+import logging
 import math
 import os
 import re
@@ -9,10 +10,15 @@ from collections import Counter
 from functools import lru_cache
 from pypdf import PdfReader
 from sqlalchemy import select, delete
-from .database import DATA_DIR, Chunk, Document
+from .database import DATA_DIR, Chunk, Document, DocumentPage, now
 from .runtime import request_json
 
 EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'bge-m3')
+logger = logging.getLogger(__name__)
+
+class OCRProcessingError(RuntimeError):
+    """User-safe OCR failure detail; provider traceback stays in server logs."""
+
 
 def setting(name, default): return os.getenv(name, default)
 
@@ -36,8 +42,19 @@ def chroma_collection():
 @lru_cache(maxsize=1)
 def ocr_engine():
     from paddleocr import PaddleOCR
-    return PaddleOCR(lang=setting('OCR_LANGUAGE', 'ne'), use_doc_orientation_classify=False,
-                     use_doc_unwarping=False, use_textline_orientation=False)
+    return PaddleOCR(
+        lang=setting('OCR_LANGUAGE', 'ne'),
+        ocr_version=setting('OCR_MODEL_VERSION', 'PP-OCRv5'),
+        device=setting('OCR_DEVICE', 'cpu'),
+        # Paddle 3.3 oneDNN can crash converting PIR attributes during CPU inference.
+        enable_mkldnn=setting('OCR_ENABLE_MKLDNN', 'false').lower() == 'true',
+        cpu_threads=int(setting('OCR_CPU_THREADS', '2')),
+        text_det_limit_side_len=int(setting('OCR_DET_MAX_SIDE', '960')),
+        text_det_limit_type='max',
+        text_recognition_batch_size=1,
+        use_doc_orientation_classify=False,
+        use_doc_unwarping=False, use_textline_orientation=False)
+
 
 def normalize(text):
     return re.sub(r'\s+', ' ', unicodedata.normalize('NFC', text)).strip()
@@ -62,15 +79,26 @@ def extract_pdf(path):
     pages = [(i + 1, normalize(page.extract_text() or '')) for i, page in enumerate(reader.pages)]
     missing = [page for page, text in pages if len(text) < 20]
     if missing and setting('OCR_BACKEND', 'disabled') == 'paddle':
-        results = ocr_engine().predict(str(path))
-        ocr_pages = {}
-        for i, result in enumerate(results):
-            value = result.json
-            if isinstance(value, str): value = json.loads(value)
-            data = value.get('res', value)
-            index = data.get('page_index')
-            page_number = (index if isinstance(index, int) else i) + 1
-            ocr_pages[page_number] = normalize(' '.join(data.get('rec_texts', [])))
+        try:
+            results = ocr_engine().predict(str(path))
+            ocr_pages = {}
+            for i, result in enumerate(results):
+                value = result.json
+                if isinstance(value, str): value = json.loads(value)
+                data = value.get('res', value)
+                index = data.get('page_index')
+                page_number = (index if isinstance(index, int) else i) + 1
+                ocr_pages[page_number] = normalize(' '.join(data.get('rec_texts', [])))
+        except Exception as error:
+            if 'onednn' in str(error).lower() or 'ConvertPirAttribute2RuntimeAttribute' in str(error):
+                message = 'OCR CPU acceleration failed. Set OCR_ENABLE_MKLDNN=false, restart the AI service, then reindex.'
+            elif isinstance(error, MemoryError) or 'resourceexhausted' in str(error).lower():
+                message = 'OCR ran out of memory. Lower OCR_DET_MAX_SIDE (for example, to 640), restart the AI service, then reindex.'
+            elif isinstance(error, (ImportError, ModuleNotFoundError)):
+                message = 'OCR dependencies could not be loaded. Check PaddlePaddle and PaddleOCR in the AI service environment.'
+            else:
+                message = 'OCR inference failed. Check the AI server logs for model-download, runtime, or memory errors, then reindex.'
+            raise OCRProcessingError(message) from error
         pages = [(page, ocr_pages.get(page, text) if page in missing else text) for page, text in pages]
     if sum(len(text) for _, text in pages) > 2_000_000: raise ValueError('Extracted text exceeds the supported limit.')
     return pages
@@ -98,6 +126,11 @@ def index_document(db, document):
                 collection.delete(where={'document_id': document.id})
                 collection.upsert(ids=[c.id for c in chunks], embeddings=[json.loads(c.embedding) for c in chunks],
                                   documents=[c.content for c in chunks], metadatas=[{'document_id': document.id, 'page': c.page} for c in chunks])
+        snapshot_time = now()
+        db.execute(delete(DocumentPage).where(DocumentPage.document_id == document.id))
+        db.add_all([DocumentPage(document_id=document.id, page=page, content=text,
+                                 needs_ocr=len(text) < 20, indexed_at=snapshot_time)
+                    for page, text in pages])
         db.execute(delete(Chunk).where(Chunk.document_id == document.id))
         db.add_all(chunks)
         document.page_count = len(pages)
@@ -105,11 +138,12 @@ def index_document(db, document):
         document.status = 'partial_ocr' if missing and chunks else 'needs_ocr' if missing else 'ready'
         document.detail = f'{missing} page(s) need OCR or contain no readable text.' if missing else ''
         db.commit()
-    except Exception:
+    except Exception as error:
+        logger.exception("Document processing failed for %s", document.id)
         db.rollback()
         document = db.get(Document, document.id)
         document.status = 'failed'
-        document.detail = 'Processing failed. Check the PDF and configured OCR/embedding services, then retry.'
+        document.detail = str(error) if isinstance(error, OCRProcessingError) else 'Processing failed. Check the AI server logs for the PDF or embedding/vector service error, then retry.'
         db.commit()
 
 STOP = set('a an the is are how what where when do does i my to for of and in on can me please tell about this that'.split())

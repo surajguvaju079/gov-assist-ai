@@ -20,6 +20,14 @@ def validate_configuration():
             raise ValueError(f'{key} must be one of {", ".join(values)}.')
     if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma' and os.getenv('EMBEDDING_BACKEND', 'lexical') != 'ollama':
         raise ValueError('Chroma requires EMBEDDING_BACKEND=ollama. Reindex after enabling embeddings.')
+    if os.getenv('OCR_ENABLE_MKLDNN', 'false').lower() not in ('true', 'false'):
+        raise ValueError('OCR_ENABLE_MKLDNN must be true or false.')
+    threads = int(os.getenv('OCR_CPU_THREADS', '2'))
+    if not 1 <= threads <= 64:
+        raise ValueError('OCR_CPU_THREADS must be between 1 and 64.')
+    side = int(os.getenv('OCR_DET_MAX_SIDE', '960'))
+    if not 128 <= side <= 2048:
+        raise ValueError('OCR_DET_MAX_SIDE must be between 128 and 2048.')
     url = urlparse(os.getenv('OLLAMA_URL', 'http://127.0.0.1:11434'))
     if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError('OLLAMA_URL must be an HTTP(S) service URL without credentials, query or fragment.')

@@ -18,7 +18,7 @@ class RuntimeChecks(unittest.TestCase):
         with patch.dict(os.environ, {'EMBEDDING_BACKEND':'lexical','GENERATION_BACKEND':'extractive','VECTOR_BACKEND':'sql','OCR_BACKEND':'disabled'}):
             with patch('govassist.runtime.installed_models') as probe: self.assertTrue(runtime_readiness()['ready']); probe.assert_not_called()
     def test_invalid_settings(self):
-        for values in [{'EMBEDDING_BACKEND':'typo'}, {'VECTOR_BACKEND':'chroma','EMBEDDING_BACKEND':'lexical'}, {'OLLAMA_URL':'file:///tmp/model'}, {'OLLAMA_REQUEST_TIMEOUT':'nan'}, {'OLLAMA_PROBE_TIMEOUT':'0'}]:
+        for values in [{'EMBEDDING_BACKEND':'typo'}, {'VECTOR_BACKEND':'chroma','EMBEDDING_BACKEND':'lexical'}, {'OLLAMA_URL':'file:///tmp/model'}, {'OLLAMA_REQUEST_TIMEOUT':'nan'}, {'OLLAMA_PROBE_TIMEOUT':'0'}, {'OCR_ENABLE_MKLDNN':'yes'}, {'OCR_CPU_THREADS':'0'}, {'OCR_DET_MAX_SIDE':'64'}]:
             with patch.dict(os.environ,values), self.assertRaises(ValueError): validate_configuration()
     def test_http_errors_and_invalid_responses(self):
         with patch('govassist.runtime.urlopen',side_effect=URLError('offline')), self.assertRaises(RuntimeUnavailable): request_json('/api/tags')

@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 from pathlib import Path
-from sqlalchemy import create_engine, String, Text, Integer, ForeignKey, UniqueConstraint
+from sqlalchemy import create_engine, String, Text, Integer, Boolean, ForeignKey, UniqueConstraint
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, sessionmaker
 
 DATA_DIR = Path(os.getenv('DATA_DIR', '.data')).resolve()
@@ -54,6 +54,15 @@ class Chunk(Base):
     content: Mapped[str] = mapped_column(Text)
     embedding: Mapped[str | None] = mapped_column(Text, nullable=True)
     embedding_model: Mapped[str | None] = mapped_column(String(150), nullable=True)
+
+class DocumentPage(Base):
+    """Text snapshot from the same indexing run that produced the searchable chunks."""
+    __tablename__ = 'document_pages'
+    document_id: Mapped[str] = mapped_column(ForeignKey('documents.id'), primary_key=True)
+    page: Mapped[int] = mapped_column(Integer, primary_key=True)
+    content: Mapped[str] = mapped_column(Text)
+    needs_ocr: Mapped[bool] = mapped_column(Boolean)
+    indexed_at: Mapped[str] = mapped_column(String(40), default=now)
 
 class QueryRecord(Base):
     __tablename__ = 'queries'
