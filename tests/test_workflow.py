@@ -14,6 +14,7 @@ from sqlalchemy import select
 from govassist.main import app
 from govassist.database import SessionLocal, User
 from govassist.pipeline import chunk_text, answer, tokens
+from govassist.runtime import RuntimeUnavailable
 
 def sample_pdf(topic='passport'):
     writer = PdfWriter()
@@ -94,6 +95,24 @@ class Workflow(unittest.TestCase):
             with patch('govassist.pipeline.ollama',return_value={'message':{'content':'Unsupported [99]'}}): self.assertEqual(answer('passport','en',evidence,'semantic')['mode'],'extractive')
             with patch('govassist.pipeline.ollama',return_value={'message':{'content':'Keep the application PDF [1].'}}): self.assertEqual(answer('passport','en',evidence,'semantic')['mode'],'rag')
         self.assertIn('राहदानी',tokens('passport'))
+    def test_readiness_detects_missing_embeddings(self):
+        self.assertEqual(self.client.get('/readiness').status_code, 200)
+        with patch.dict(os.environ, {'EMBEDDING_BACKEND':'ollama'}):
+            with patch('govassist.runtime.installed_models', return_value={'bge-m3:latest'}):
+                response=self.client.get('/readiness')
+                self.assertEqual(response.status_code,503)
+                self.assertTrue(response.json()['runtime_ready'])
+                self.assertGreater(response.json()['corpus']['reindex_required'],0)
+            with patch('govassist.runtime.installed_models', side_effect=RuntimeUnavailable('offline')):
+                self.assertFalse(self.client.get('/readiness').json()['runtime_ready'])
+    def test_embedding_validation_and_unload(self):
+        from govassist.pipeline import embed, ollama
+        for vectors in [[[0.0,0.0]], [[True,1.0]], [[float('nan'),1]], [[1.0],[1.0,2.0]]]:
+            with patch('govassist.pipeline.ollama',return_value={'embeddings':vectors}):
+                with self.assertRaises(ValueError): embed(['one','two'] if len(vectors)==2 else ['one'])
+        with patch('govassist.pipeline.request_json',return_value={}) as request:
+            ollama('/api/embed',{'input':['hello']})
+            self.assertEqual(request.call_args[0][1]['keep_alive'],'0')
     def test_semantic_adapter_and_service_failure(self):
         import json
         from govassist.database import Chunk

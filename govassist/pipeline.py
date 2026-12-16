@@ -7,24 +7,23 @@ import unicodedata
 import uuid
 from collections import Counter
 from functools import lru_cache
-from urllib.request import Request, urlopen
 from pypdf import PdfReader
 from sqlalchemy import select, delete
 from .database import DATA_DIR, Chunk, Document
+from .runtime import request_json
 
 EMBEDDING_MODEL = os.getenv('EMBEDDING_MODEL', 'bge-m3')
 
 def setting(name, default): return os.getenv(name, default)
 
 def ollama(path, payload):
-    req = Request(setting('OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/') + path,
-                  data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
-    with urlopen(req, timeout=120) as response:
-        return json.loads(response.read(4 * 1024 * 1024))
+    # Explicit unload keeps embedding and generation models from competing for RAM.
+    payload = {**payload, 'keep_alive': setting('OLLAMA_KEEP_ALIVE', '0')}
+    return request_json(path, payload)
 
 def embed(texts):
     vectors = ollama('/api/embed', {'model': EMBEDDING_MODEL, 'input': texts})['embeddings']
-    if len(vectors) != len(texts) or not all(v and all(isinstance(x, (int, float)) and math.isfinite(x) for x in v) for v in vectors):
+    if not isinstance(vectors, list) or len(vectors) != len(texts) or not all(isinstance(v, list) and v and all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in v) and any(x != 0 for x in v) for v in vectors) or len({len(v) for v in vectors}) != 1:
         raise ValueError('Embedding service returned invalid vectors.')
     return vectors
 

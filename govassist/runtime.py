@@ -1,0 +1,107 @@
+"""Bounded Ollama client and lightweight configuration/readiness checks."""
+import importlib.util
+import json
+import math
+import os
+import time
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlparse
+from urllib.request import Request, urlopen
+
+class RuntimeUnavailable(RuntimeError):
+    pass
+
+def validate_configuration():
+    options = {'EMBEDDING_BACKEND': ('lexical', 'ollama'), 'GENERATION_BACKEND': ('extractive', 'ollama'),
+               'VECTOR_BACKEND': ('sql', 'chroma'), 'OCR_BACKEND': ('disabled', 'paddle')}
+    defaults = {'EMBEDDING_BACKEND': 'lexical', 'GENERATION_BACKEND': 'extractive', 'VECTOR_BACKEND': 'sql', 'OCR_BACKEND': 'disabled'}
+    for key, values in options.items():
+        if os.getenv(key, defaults[key]) not in values:
+            raise ValueError(f'{key} must be one of {", ".join(values)}.')
+    if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma' and os.getenv('EMBEDDING_BACKEND', 'lexical') != 'ollama':
+        raise ValueError('Chroma requires EMBEDDING_BACKEND=ollama. Reindex after enabling embeddings.')
+    url = urlparse(os.getenv('OLLAMA_URL', 'http://127.0.0.1:11434'))
+    if url.scheme not in ('http', 'https') or not url.hostname or url.username or url.password or url.query or url.fragment:
+        raise ValueError('OLLAMA_URL must be an HTTP(S) service URL without credentials, query or fragment.')
+    for key, default in [('OLLAMA_REQUEST_TIMEOUT', '120'), ('OLLAMA_PROBE_TIMEOUT', '3')]:
+        value = float(os.getenv(key, default))
+        if not math.isfinite(value) or not 0 < value <= 600:
+            raise ValueError(f'{key} must be a number greater than zero and at most 600.')
+
+def endpoint(path):
+    return os.getenv('OLLAMA_URL', 'http://127.0.0.1:11434').rstrip('/') + path
+
+def request_json(path, payload=None, timeout=None):
+    req = Request(endpoint(path), data=None if payload is None else json.dumps(payload).encode(),
+                  headers={'Content-Type': 'application/json'})
+    try:
+        with urlopen(req, timeout=timeout or float(os.getenv('OLLAMA_REQUEST_TIMEOUT', '120'))) as response:
+            raw = response.read(4 * 1024 * 1024 + 1)
+        if len(raw) > 4 * 1024 * 1024:
+            raise RuntimeUnavailable('Ollama response exceeded the supported size.')
+        result = json.loads(raw)
+        if not isinstance(result, dict) or result.get('error'):
+            raise RuntimeUnavailable('Ollama returned an error or invalid response.')
+        return result
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
+        raise RuntimeUnavailable('Ollama is unavailable or returned an invalid response. Check its address and installed models.') from error
+
+def canonical_model(name):
+    return name if ':' in name.rsplit('/', 1)[-1] else name + ':latest'
+
+def installed_models(timeout=None):
+    payload = request_json('/api/tags', timeout=timeout)
+    if not isinstance(payload.get('models'), list):
+        raise RuntimeUnavailable('Ollama returned an invalid model list.')
+    return {canonical_model(item.get('name') or item.get('model', '')) for item in payload['models'] if isinstance(item, dict)}
+
+def runtime_readiness():
+    embedding = os.getenv('EMBEDDING_BACKEND', 'lexical')
+    generation = os.getenv('GENERATION_BACKEND', 'extractive')
+    needed = {}
+    if embedding == 'ollama': needed['embeddings'] = os.getenv('EMBEDDING_MODEL', 'bge-m3')
+    if generation == 'ollama': needed['generation'] = os.getenv('GENERATION_MODEL', 'qwen2.5:1.5b')
+    checks = {}
+    if needed:
+        try:
+            installed = installed_models(float(os.getenv('OLLAMA_PROBE_TIMEOUT', '3')))
+            checks.update({key: {'ready': canonical_model(model) in installed, 'model': model,
+                                  'detail': 'Model installed.' if canonical_model(model) in installed else 'Model is missing; run the model setup command.'}
+                           for key, model in needed.items()})
+        except RuntimeUnavailable:
+            checks.update({key: {'ready': False, 'model': model, 'detail': 'Local model service is unreachable.'} for key, model in needed.items()})
+    if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma':
+        available = importlib.util.find_spec('chromadb') is not None
+        checks['vectors'] = {'ready': available, 'detail': 'Chroma package installed.' if available else 'Install the optional Chroma package.'}
+    if os.getenv('OCR_BACKEND', 'disabled') == 'paddle':
+        available = importlib.util.find_spec('paddleocr') is not None and importlib.util.find_spec('paddle') is not None
+        checks['ocr'] = {'ready': available, 'detail': 'OCR packages installed; model execution is not probed.' if available else 'Install PaddleOCR and its PaddlePaddle runtime.'}
+    return {'ready': all(check['ready'] for check in checks.values()), 'checks': checks,
+            'probe': 'availability-only; use the model check --probe command to verify inference'}
+
+def pull_model(model, report=print):
+    req = Request(endpoint('/api/pull'), data=json.dumps({'model': model, 'stream': True}).encode(), headers={'Content-Type': 'application/json'})
+    previous = None
+    try:
+        with urlopen(req, timeout=120) as response:
+            while True:
+                line = response.readline(1024 * 1024 + 1)
+                if not line: break
+                if len(line) > 1024 * 1024: raise RuntimeUnavailable('Invalid model download response.')
+                value = json.loads(line)
+                if value.get('error'): raise RuntimeUnavailable(f'Model download failed for {model}.')
+                status = value.get('status', '')
+                if status != previous:
+                    report(f'{model}: {status}')
+                    previous = status
+        if previous != 'success': raise RuntimeUnavailable(f'Model download did not complete for {model}.')
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
+        raise RuntimeUnavailable(f'Unable to download {model}. Check the local model service and network.') from error
+
+def wait_for_runtime(seconds):
+    deadline = time.monotonic() + seconds
+    while True:
+        try: return installed_models(timeout=2)
+        except RuntimeUnavailable:
+            if time.monotonic() >= deadline: raise
+            time.sleep(min(1, max(0, deadline - time.monotonic())))

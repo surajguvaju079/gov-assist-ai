@@ -69,3 +69,19 @@ Each JSONL entry has the following shape, using real indexed IDs and human-selec
 The evaluator reports page-level precision/recall and retrieval latency. Human or independently validated evaluation is still required for faithfulness, answer relevance, translation quality and real-world usability. No model-quality scores have been measured or claimed.
 
 The base integration suite uses synthetic two-page PDFs and temporary SQLite databases. Local Ollama, PaddleOCR, ChromaDB and PostgreSQL need separate runtime acceptance testing; controlled adapter tests do not establish live model quality.
+
+## Runtime checks and model setup
+
+`GET /readiness` checks the configured Ollama model list with a short timeout, optional OCR/vector package availability, and how many searchable passages lack embeddings from the configured model. It returns 503 for missing runtime dependencies or passages needing reindexing. Its `runtime_ready` field separates service/model availability from corpus readiness; `corpus.empty` does not pretend that a new library contains evidence. It does not load models or run OCR merely to check readiness.
+
+```bash
+python -m govassist.models pull --wait 120
+python -m govassist.models check
+python -m govassist.models check --probe
+```
+
+The last command runs a real embedding and a short synthetic cited-answer check. It is an operational check, not a government-answer or translation-quality evaluation. The explicit pull command skips models already installed. Interrupted/failed pulls exit with an error, so the Compose setup container cannot falsely unblock the API.
+
+Configuration is validated on API startup. Unknown backend modes, Chroma without embeddings, invalid model-service URLs and invalid request timeouts fail explicitly. Inference responses have a size limit. Embedding vectors must have consistent dimensions, finite non-boolean values, and nonzero magnitude. `OLLAMA_KEEP_ALIVE=0` is applied to inference calls by default.
+
+The root `compose.rag.yml` overlay adds CPU Ollama and a model-setup service to the existing PostgreSQL/API configuration. The baseline Compose file remains keyless. See the workspace README for commands.
