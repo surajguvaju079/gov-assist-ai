@@ -129,6 +129,19 @@ def login(body: Login, response: Response, request: Request, db: Session = Depen
     create_session(db,user,response)
     return public_user(user)
 
+@app.post('/auth/admin/login')
+def admin_login(body: Login, response: Response, request: Request, db: Session = Depends(get_db)):
+    email = clean_email(body.email)
+    throttle(request, email)
+    user = db.scalar(select(User).where(User.email == email))
+    stored = user.password_hash if user else '0'*32+':'+'0'*128
+    if not verify_password(body.password, stored) or not user:
+        raise HTTPException(401, 'Invalid email or password.')
+    if user.role != 'ADMIN':
+        raise HTTPException(403, 'Administrator access required.')
+    create_session(db, user, response)
+    return public_user(user)
+
 @app.get('/auth/me')
 def me(user: User = Depends(require_user)): return public_user(user)
 

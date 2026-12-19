@@ -53,6 +53,21 @@ class Workflow(unittest.TestCase):
         self.assertEqual(c.post('/auth/logout').status_code,204); self.assertEqual(c.get('/auth/me').status_code,401)
         self.assertEqual(c.post('/auth/login',json={'email':'admin@example.com','password':'wrong'}).status_code,401)
         self.assertEqual(c.post('/auth/login',json={'email':'admin@example.com','password':'TestOnly-Password123!'}).status_code,200); c.close()
+    def test_admin_login_is_required_for_management(self):
+        visitor=TestClient(app)
+        self.assertEqual(visitor.post('/auth/admin/login',json={'email':'admin@example.com','password':'wrong'}).status_code,401)
+        self.assertEqual(visitor.get('/auth/me').status_code,401)
+        citizen=self.citizen()
+        email=citizen.get('/auth/me').json()['email']
+        citizen.post('/auth/logout')
+        self.assertEqual(citizen.post('/auth/admin/login',json={'email':email,'password':'TestOnly-Password123!'}).status_code,403)
+        self.assertEqual(citizen.get('/auth/me').status_code,401)
+        response=visitor.post('/auth/admin/login',json={'email':'admin@example.com','password':'TestOnly-Password123!'})
+        self.assertEqual(response.status_code,200);self.assertEqual(response.json()['role'],'ADMIN')
+        self.assertEqual(visitor.get('/auth/me').json()['role'],'ADMIN')
+        self.assertEqual(self.client.post('/query',json={'question':'passport'}).status_code,200)
+        visitor.close();citizen.close()
+
     def test_page_evidence_and_languages(self):
         doc=next(d for d in self.client.get('/documents').json() if d['id']==self.id)
         self.assertEqual(doc['status'],'ready'); self.assertEqual(doc['page_count'],2)
