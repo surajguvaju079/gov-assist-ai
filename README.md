@@ -1,6 +1,6 @@
 # GovAssist document intelligence API
 
-FastAPI application in `govassist/main.py`. The proposal calls for a Python/FastAPI backend; this service now implements the document workflow, accounts and history. The original NestJS project remains separate.
+FastAPI document intelligence service. NestJS now owns application authentication, storage records, jobs and history; this service handles private processing/retrieval. See [the integrated setup and migration guide](../docs/separate-services.md). Legacy account/document endpoints are retained for migration and regression tests, and are disabled in internal-only deployment.
 
 ## Start
 
@@ -8,16 +8,34 @@ FastAPI application in `govassist/main.py`. The proposal calls for a Python/Fast
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.lock.txt
+set -a
+source .env
+set +a
 uvicorn govassist.main:app --host 127.0.0.1 --port 8000 --workers 1
 ```
 
-Open http://127.0.0.1:8000/docs for OpenAPI. The frontend talks through its same-origin gateway. `.env.example` documents settings; environment variables must be exported by your shell or process manager (this service does not automatically load .env files).
+In internal-only mode, public docs and legacy routes are blocked. NestJS calls `/internal/*` with `X-Service-Key`; the frontend calls NestJS through its same-origin gateway. `.env.example` documents settings; environment variables must be exported by your shell or process manager (this service does not automatically load .env files).
 
 Default data is SQLite + PDFs under `.data/`, ignored by Git. Use `DATABASE_URL=postgresql+psycopg://...` for a new PostgreSQL database. SQLAlchemy `create_all` initializes tables; it does not replace schema migrations for future upgrades. Do not reuse the NestJS database.
 
-Registration always creates a USER role. Promote a registered account locally with `python -m govassist.admin email@example.com`. No public admin-registration route or hard-coded account exists.
+Create/promote application administrators with the NestJS operator command. The older Python account tools apply only to legacy standalone data.
 
-## API
+## Private API
+
+All routes require `X-Service-Key` matching `AI_INTERNAL_SECRET`:
+
+- `GET /internal/health`, `/internal/readiness`
+- `POST /internal/documents/{id}/index`: immutable content checksum, document version, metadata, approved download URL; processing is synchronous for the external durable worker.
+- `DELETE /internal/documents/{id}`: idempotent index/cache deletion.
+- `GET /internal/documents/{id}`, `/internal/documents/{id}/pages/{page}`: indexed evidence snapshots.
+- `POST /internal/query`, `/internal/search`: require the backend's document-ID allowlist.
+
+Set `AI_INTERNAL_ONLY=true` for separated hosting. `DOCUMENT_DOWNLOAD_ORIGINS` must contain exact permitted storage origins. The index database and DATA_DIR need durable storage; original source PDFs are owned by NestJS/S3. Keep one AI process for the current local model/index coordination.
+
+## Legacy standalone API (migration/regression only)
+
+The following routes are unavailable in internal-only mode. Standalone compatibility requires `AI_INTERNAL_ONLY=false`; do not expose that mode as the new application's backend.
+
 
 | Route | Access | Behavior |
 |---|---|---|
@@ -105,3 +123,14 @@ The tested local CPU configuration uses `OCR_MODEL_VERSION=PP-OCRv5`, `OCR_DEVIC
 Detection uses a maximum-side resize limit and recognition processes one crop per batch. This avoids the reproduced ~10 GB allocation on an A4 scanned page. Lower `OCR_DET_MAX_SIDE` to 640 if memory remains constrained; reduced resolution can reduce recognition quality. Restart after configuration changes. OCR remains local; downloaded models are reused from the local PaddleX cache.
 
 Processing failures now log their traceback in the AI server and return a user-safe OCR-specific message for acceleration errors, missing dependencies, inference failures and insufficient memory. Provider exception contents are not exposed in the document's public status text.
+
+
+## Verified CPU OCR environment
+
+The optional `requirements-ocr.lock.txt` captures the Python 3.12/Linux CPU environment verified with PaddlePaddle 3.3.0 and PaddleOCR 3.8.0. It includes base API dependencies. For the same environment:
+
+```bash
+.venv/bin/python -m pip install -r requirements-ocr.lock.txt
+```
+
+GPU/other-platform installations require the appropriate Paddle runtime. Keep model weights cached on persistent storage, and keep `OCR_ENABLE_MKLDNN=false` for the observed CPU compatibility issue. This does not enable OCR automatically: export `OCR_BACKEND=paddle`, `OCR_LANGUAGE=ne` and the remaining `.env` settings when launching the service.

@@ -165,8 +165,12 @@ def cosine(a, b):
     denom = math.sqrt(sum(x*x for x in a) * sum(x*x for x in b))
     return sum(x*y for x,y in zip(a,b)) / denom if denom else 0
 
-def retrieve(db, question, limit=4):
-    rows = db.execute(select(Chunk, Document).join(Document).where(Document.status.in_(['ready', 'partial_ocr']))).all()
+def retrieve(db, question, limit=4, document_ids=None):
+    query = select(Chunk, Document).join(Document).where(Document.status.in_(['ready', 'partial_ocr']))
+    if document_ids is not None:
+        if not document_ids: return [], 'lexical' if setting('EMBEDDING_BACKEND', 'lexical') == 'lexical' else 'semantic'
+        query = query.where(Document.id.in_(document_ids))
+    rows = db.execute(query).all()
     if not rows: return [], 'lexical' if setting('EMBEDDING_BACKEND', 'lexical') == 'lexical' else 'semantic'
     semantic = setting('EMBEDDING_BACKEND', 'lexical') == 'ollama'
     query_vector = embed([question])[0] if semantic else None

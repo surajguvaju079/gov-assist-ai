@@ -1,4 +1,5 @@
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -22,6 +23,8 @@ from .runtime import runtime_readiness, validate_configuration
 @asynccontextmanager
 async def lifespan(app):
     validate_configuration()
+    if os.getenv('AI_INTERNAL_ONLY', 'false').lower() == 'true' and len(os.getenv('AI_INTERNAL_SECRET', '')) < 32:
+        raise ValueError('AI_INTERNAL_SECRET must contain at least 32 characters in internal mode.')
     init_db()
     with SessionLocal() as db:
         for document in db.scalars(select(Document).where(Document.status == 'processing')):
@@ -37,6 +40,13 @@ auth_lock = Lock()
 
 @app.middleware('http')
 async def security_headers(request: Request, call_next):
+    secret = os.getenv('AI_INTERNAL_SECRET', '')
+    internal_only = os.getenv('AI_INTERNAL_ONLY', 'true' if secret else 'false').lower() == 'true'
+    if request.url.path.startswith('/internal/'):
+        if len(secret) < 32 or not hmac.compare_digest(request.headers.get('x-service-key', '').encode(), secret.encode()):
+            return Response('Service authentication required', status_code=401)
+    elif internal_only:
+        return Response('Not found', status_code=404)
     # The Next.js gateway enforces same-origin writes. Direct cookie-authenticated
     # browser writes must also originate from an explicitly allowed frontend.
     if request.method not in ('GET','HEAD','OPTIONS') and request.headers.get('origin'):
@@ -304,3 +314,8 @@ def feedback(query_id: str,body: Feedback,user: User = Depends(require_user),db:
     row.feedback = body.value
     db.commit()
     return {'feedback':row.feedback}
+
+# Only authenticated service calls reach this router. Legacy routes remain available
+# in standalone mode for migration/testing, and are blocked in internal deployment.
+from .internal import router as internal_router
+app.include_router(internal_router)

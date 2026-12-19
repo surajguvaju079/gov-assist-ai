@@ -257,4 +257,64 @@ class Workflow(unittest.TestCase):
         self.assertEqual(self.client.get(f'/documents/{id}/file').status_code,404)
         self.assertEqual(self.client.get(f'/documents/{id}/pages/2').status_code,404)
         with SessionLocal() as db: self.assertIsNone(db.get(DocumentPage,(id,2)))
+    def test_internal_api_requires_service_key_and_blocks_legacy_routes(self):
+        secret = 'test-internal-key-' + 'x' * 32
+        with patch.dict(os.environ, {'AI_INTERNAL_SECRET':secret, 'AI_INTERNAL_ONLY':'true'}):
+            self.assertEqual(self.client.get('/internal/health').status_code,401)
+            self.assertEqual(self.client.get('/internal/health',headers={'X-Service-Key':'incorrect'}).status_code,401)
+            self.assertEqual(self.client.get('/internal/health',headers={'X-Service-Key':secret}).status_code,200)
+            self.assertEqual(self.admin.post('/auth/admin/login',json={'email':'admin@example.com','password':'TestOnly-Password123!'}).status_code,404)
+            self.assertEqual(self.admin.get('/documents').status_code,404)
+
+    def test_internal_index_is_idempotent_and_retrieval_is_scoped(self):
+        import hashlib
+        secret = 'test-internal-key-' + 'x' * 32
+        headers = {'X-Service-Key':secret}
+        document_id = str(uuid.uuid4())
+        pdf = sample_pdf('internalfixture')
+        body = {'version':1,'title':'Internal fixture','source_url':'https://example.gov.np/test','department':'Testing','language':'en',
+                'sha256':hashlib.sha256(pdf).hexdigest(),'download_url':'https://storage.invalid/fixture.pdf'}
+        with patch.dict(os.environ, {'AI_INTERNAL_SECRET':secret,'AI_INTERNAL_ONLY':'true'}), patch('govassist.internal.download_pdf',return_value=pdf) as download:
+            first = self.client.post(f'/internal/documents/{document_id}/index',json=body,headers=headers)
+            self.assertEqual(first.status_code,200,first.text)
+            self.assertEqual(first.json()['status'],'ready')
+            again = self.client.post(f'/internal/documents/{document_id}/index',json=body,headers=headers)
+            self.assertEqual(again.json()['chunk_count'],first.json()['chunk_count'])
+            self.assertEqual(download.call_count,1)
+            result = self.client.post('/internal/query',json={'question':'internalfixture','document_ids':[]},headers=headers)
+            self.assertEqual(result.json()['sources'],[])
+            result = self.client.post('/internal/query',json={'question':'internalfixture','document_ids':[document_id]},headers=headers)
+            self.assertEqual(result.json()['sources'][0]['document_id'],document_id)
+            self.assertEqual(self.client.get(f'/internal/documents/{document_id}/pages/2',headers=headers).status_code,200)
+            self.assertEqual(self.client.post(f'/internal/documents/{document_id}/index',json={**body,'version':2},headers=headers).status_code,200)
+            self.assertEqual(self.client.post(f'/internal/documents/{document_id}/index',json=body,headers=headers).status_code,409)
+            self.assertEqual(self.client.delete(f'/internal/documents/{document_id}',headers=headers).status_code,204)
+            self.assertEqual(self.client.delete(f'/internal/documents/{document_id}',headers=headers).status_code,204)
+
+    def test_migration_can_reuse_existing_compatible_snapshot_without_ocr(self):
+        import hashlib
+        pdf = sample_pdf('migrationreuse')
+        document_id = self.upload(pdf).json()['id']
+        secret = 'test-internal-key-' + 'x' * 32
+        body = {'version':1,'title':'Migrated fixture','source_url':'https://example.gov.np/test','department':'Testing','language':'en',
+                'sha256':hashlib.sha256(pdf).hexdigest(),'download_url':'https://storage.invalid/fixture.pdf','reuse_existing':True}
+        with patch.dict(os.environ, {'AI_INTERNAL_SECRET':secret}), patch('govassist.internal.download_pdf') as download:
+            response = self.client.post(f'/internal/documents/{document_id}/index',json=body,headers={'X-Service-Key':secret})
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(response.json()['status'],'ready')
+            self.assertEqual(response.json()['title'],'Migrated fixture')
+            download.assert_not_called()
+            self.assertEqual(self.client.delete(f'/internal/documents/{document_id}',headers={'X-Service-Key':secret}).status_code,204)
+
+    def test_internal_storage_download_rejects_unapproved_origins_and_checksum(self):
+        from govassist.internal import download_pdf
+        from fastapi import HTTPException
+        with self.assertRaises(HTTPException): download_pdf('http://169.254.169.254/latest/meta-data/')
+        with self.assertRaises(HTTPException): download_pdf('http://127.0.0.1:5000/api/auth/me')
+        secret='test-internal-key-'+'x'*32
+        body={'version':1,'title':'Fixture','source_url':'https://example.gov.np/test','department':'Testing','language':'en','sha256':'0'*64,'download_url':'https://storage.invalid/test.pdf'}
+        with patch.dict(os.environ, {'AI_INTERNAL_SECRET':secret}), patch('govassist.internal.download_pdf',return_value=sample_pdf('badchecksum')):
+            response=self.client.post(f'/internal/documents/{uuid.uuid4()}/index',json=body,headers={'X-Service-Key':secret})
+            self.assertEqual(response.status_code,422)
+
 if __name__=='__main__': unittest.main()

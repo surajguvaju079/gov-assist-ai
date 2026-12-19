@@ -64,6 +64,12 @@ class DocumentPage(Base):
     needs_ocr: Mapped[bool] = mapped_column(Boolean)
     indexed_at: Mapped[str] = mapped_column(String(40), default=now)
 
+class IndexReceipt(Base):
+    """Successful internal processing version, separate from application records."""
+    __tablename__ = 'index_receipts'
+    document_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer)
+
 class QueryRecord(Base):
     __tablename__ = 'queries'
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
