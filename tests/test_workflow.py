@@ -6,7 +6,7 @@ import unittest
 import uuid
 from unittest.mock import patch
 sandbox = tempfile.TemporaryDirectory(prefix='govassist-test-')
-os.environ.update(DATA_DIR=sandbox.name,DATABASE_URL=f'sqlite:///{sandbox.name}/test.db',EMBEDDING_BACKEND='lexical',GENERATION_BACKEND='extractive',OCR_BACKEND='disabled')
+os.environ.update(AI_INTERNAL_ONLY='false',AI_INTERNAL_SECRET='',DATA_DIR=sandbox.name,DATABASE_URL=f'sqlite:///{sandbox.name}/test.db',EMBEDDING_BACKEND='lexical',GENERATION_BACKEND='extractive',OCR_BACKEND='disabled')
 from fastapi.testclient import TestClient
 from pypdf import PdfWriter, PdfReader
 from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
@@ -316,5 +316,40 @@ class Workflow(unittest.TestCase):
         with patch.dict(os.environ, {'AI_INTERNAL_SECRET':secret}), patch('govassist.internal.download_pdf',return_value=sample_pdf('badchecksum')):
             response=self.client.post(f'/internal/documents/{uuid.uuid4()}/index',json=body,headers={'X-Service-Key':secret})
             self.assertEqual(response.status_code,422)
+
+    def test_question_specific_nepali_sections_and_same_page_citations(self):
+        from test_relevance import NOTICE, NEPALI, INDIAN
+        from govassist.database import Chunk
+        from govassist.pipeline import retrieve
+        with patch('govassist.pipeline.extract_pdf', return_value=[(1, NOTICE)]):
+            response = self.upload(sample_pdf('question-specific-fixture'))
+        self.assertEqual(response.status_code, 202)
+        document_id = response.json()['id']
+        try:
+            for question, expected, excluded in [(NEPALI, 'अल्फा', 'बिटा'), (INDIAN, 'बिटा', 'अल्फा')]:
+                result = self.client.post('/query', json={'question': question, 'language': 'ne'}).json()
+                self.assertEqual(result['mode'], 'extractive')
+                self.assertIn(expected, result['answer'])
+                self.assertNotIn(excluded, result['answer'])
+                self.assertEqual(len(result['sources']), 1)
+                citation = result['sources'][0]
+                self.assertEqual(citation['document_id'], document_id)
+                page = self.client.get(f'/documents/{document_id}/pages/1').json()
+                self.assertIn(citation['excerpt'], page['text'])
+                self.assertIn(citation['chunk_id'], [p['id'] for p in page['passages']])
+            with SessionLocal() as db:
+                found, mode = retrieve(db, 'नेपाली र भारतीय नागरिकका कागजातहरू के के हुन्?', document_ids=[document_id])
+                self.assertEqual(mode, 'lexical')
+                self.assertEqual(len(found), 2)
+                self.assertEqual(found[0]['page'], found[1]['page'])
+                self.assertEqual(found[0]['chunk_id'], found[1]['chunk_id'])
+                self.assertEqual(retrieve(db, NEPALI, document_ids=[])[0], [])
+                self.assertEqual(len(list(db.scalars(select(Chunk).where(Chunk.document_id == document_id)))), 1)
+            for question in ['मंगल ग्रहको तापक्रम कति छ?', 'नेपाली नागरिकका लागि शुल्क कति हो?']:
+                result = self.client.post('/query', json={'question': question, 'language': 'ne'}).json()
+                self.assertEqual(result['mode'], 'no-evidence')
+                self.assertEqual(result['sources'], [])
+        finally:
+            self.admin.delete(f'/documents/{document_id}')
 
 if __name__=='__main__': unittest.main()

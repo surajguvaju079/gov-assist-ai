@@ -6,7 +6,6 @@ import os
 import re
 import unicodedata
 import uuid
-from collections import Counter
 from functools import lru_cache
 from pypdf import PdfReader
 from sqlalchemy import select, delete
@@ -146,19 +145,46 @@ def index_document(db, document):
         document.detail = str(error) if isinstance(error, OCRProcessingError) else 'Processing failed. Check the AI server logs for the PDF or embedding/vector service error, then retry.'
         db.commit()
 
-STOP = set('a an the is are how what where when do does i my to for of and in on can me please tell about this that'.split())
-# Small bilingual expansion for the lexical baseline; this is not an embedding model.
-ALIASES = {'passport':'राहदानी', 'citizenship':'नागरिकता', 'identity':'परिचयपत्र', 'tax':'कर', 'license':'अनुमतिपत्र', 'documents':'कागजात', 'fee':'शुल्क'}
+# Unicode-aware tokenization and literal, question-focused source spans.
+from .relevance import tokens, source_spans, rank_spans
 
-def tokens(text):
-    terms = re.findall(r'[^\W_]+', unicodedata.normalize('NFC', text).lower(), re.UNICODE)
-    # Preserve Devanagari combining marks, which Python's \w does not include.
-    terms += re.findall(r'[\u0900-\u097f]+', text)
-    result = [t for t in terms if t not in STOP and len(t) > 1]
-    for en, ne in ALIASES.items():
-        if en in result: result.append(ne)
-        if ne in result: result.append(en)
-    return Counter(result)
+
+def lexical_retrieve(db, rows, question, limit):
+    pages = {}
+    for chunk, document in rows:
+        key = (document.id, chunk.page)
+        if key not in pages:
+            pages[key] = (document, [])
+        pages[key][1].append(chunk)
+    ids = {document_id for document_id, _ in pages}
+    snapshots = {(page.document_id, page.page): page for page in db.scalars(
+        select(DocumentPage).where(DocumentPage.document_id.in_(ids)))}
+    candidates = []
+    for key, (document, chunks) in pages.items():
+        chunks.sort(key=lambda chunk: chunk.position)
+        snapshot = snapshots.get(key)
+        # Older indexes without page snapshots still have usable chunk evidence.
+        texts = [snapshot.content] if snapshot and not snapshot.needs_ocr else [chunk.content for chunk in chunks]
+        seen = set()
+        for text in texts:
+            for span in source_spans(text):
+                if span.text in seen:
+                    continue
+                seen.add(span.text)
+                def overlap(chunk):
+                    if span.text in chunk.content:
+                        return len(span.text)
+                    offset = text.find(chunk.content)
+                    return max(0, min(span.end, offset + len(chunk.content)) - max(span.start, offset)) if offset >= 0 else 0
+                anchor = max(chunks, key=overlap)
+                candidates.append((span, (anchor, document)))
+    found = []
+    for score, span, (chunk, document) in rank_spans(question, candidates, limit):
+        found.append({'chunk_id': chunk.id, 'document_id': document.id, 'title': document.title,
+                      'page': chunk.page, 'excerpt': span.text, 'score': round(score, 4),
+                      'source_url': document.source_url,
+                      'document_url': f'/api/knowledge/documents/{document.id}/file#page={chunk.page}'})
+    return found, 'lexical'
 
 def cosine(a, b):
     if len(a) != len(b): return 0
@@ -173,23 +199,18 @@ def retrieve(db, question, limit=4, document_ids=None):
     rows = db.execute(query).all()
     if not rows: return [], 'lexical' if setting('EMBEDDING_BACKEND', 'lexical') == 'lexical' else 'semantic'
     semantic = setting('EMBEDDING_BACKEND', 'lexical') == 'ollama'
-    query_vector = embed([question])[0] if semantic else None
+    if not semantic:
+        return lexical_retrieve(db, rows, question, limit)
+    query_vector = embed([question])[0]
     chroma_scores = None
     if semantic and setting('VECTOR_BACKEND', 'sql') == 'chroma':
         result = chroma_collection().query(query_embeddings=[query_vector], n_results=min(100, len(rows)))
         chroma_scores = {key: 1-distance for key,distance in zip(result['ids'][0], result['distances'][0])}
-    q = tokens(question)
-    term_counts = {c.id: tokens(c.content) for c, d in rows} if not semantic else {}
-    frequencies = Counter(t for counts in term_counts.values() for t in counts)
     scores = []
     for chunk, document in rows:
-        if semantic:
-            if chunk.embedding_model != EMBEDDING_MODEL or not chunk.embedding: continue
-            score = chroma_scores.get(chunk.id, 0) if chroma_scores is not None else cosine(query_vector, json.loads(chunk.embedding))
-        else:
-            content = term_counts[chunk.id]
-            score = sum(min(count, content[t]) * (math.log((len(rows)+1)/(1+frequencies[t]))+1) for t,count in q.items()) / max(1, math.sqrt(sum(content.values())))
-        if score > (0.25 if semantic else 0.05): scores.append((score, chunk, document))
+        if chunk.embedding_model != EMBEDDING_MODEL or not chunk.embedding: continue
+        score = chroma_scores.get(chunk.id, 0) if chroma_scores is not None else cosine(query_vector, json.loads(chunk.embedding))
+        if score > 0.25: scores.append((score, chunk, document))
     scores.sort(key=lambda x: x[0], reverse=True)
     # Avoid crowding the answer with overlapping chunks from the same page.
     found, seen = [], set()
@@ -209,7 +230,7 @@ def answer(question, language, evidence, retrieval_mode):
     sources = [{**item, 'citation':i+1} for i,item in enumerate(evidence)]
     fallback = '\n\n'.join(f'[{i+1}] {item["title"]} · {"Page" if language == "en" else "पृष्ठ"} {item["page"]}\n{item["excerpt"]}' for i,item in enumerate(evidence))
     result = {'answer':fallback, 'sources':sources, 'mode':'extractive', 'retrieval_mode':retrieval_mode,
-              'warning':'Showing original source excerpts; excerpts are not translated.' if language == 'en' else 'मूल स्रोतका अंशहरू देखाइएको छ; अंशहरू अनुवाद गरिएका छैनन्।'}
+              'warning':'Showing question-matched source excerpts, not a generated answer. OCR errors may remain.' if language == 'en' else 'प्रश्नसँग मिलेका मूल स्रोतका अंशहरू देखाइएको छ; यो उत्पन्न गरिएको उत्तर होइन। OCR त्रुटि बाँकी हुन सक्छ।'}
     if setting('GENERATION_BACKEND', 'extractive') != 'ollama': return result
     context = '\n\n'.join(f'[{i+1}] {item["title"]}, page {item["page"]}: {item["excerpt"]}' for i,item in enumerate(evidence))
     try:

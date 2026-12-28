@@ -134,3 +134,10 @@ The optional `requirements-ocr.lock.txt` captures the Python 3.12/Linux CPU envi
 ```
 
 GPU/other-platform installations require the appropriate Paddle runtime. Keep model weights cached on persistent storage, and keep `OCR_ENABLE_MKLDNN=false` for the observed CPU compatibility issue. This does not enable OCR automatically: export `OCR_BACKEND=paddle`, `OCR_LANGUAGE=ne` and the remaining `.env` settings when launching the service.
+
+
+## Question-specific extractive baseline
+
+The lexical baseline uses Unicode-aware words and small bilingual concept/suffix rules. It retrieves exact sentences or numbered sections from saved page snapshots, rather than returning a whole mixed-topic chunk. Distinguishing section headings keep groups such as Nepali and Indian citizens apart. Results retain real document/page/chunk citations, and multiple sections from one page can be returned. Unsupported queries with no matching evidence return `no-evidence`; requests for absent fee/deadline/duration/age information are rejected conservatively. Existing indexes with page snapshots do not need reindexing for this retrieval change.
+
+This remains a limited lexical/extractive mode: excerpts preserve original OCR mistakes, they are not translated, and the system does not synthesize a fluent answer without a configured generation model. Semantic embeddings/generation remain separate optional runtime choices.
