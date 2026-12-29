@@ -1,23 +1,40 @@
-"""Bounded Ollama client and lightweight configuration/readiness checks."""
+"""Bounded local-model client and generation-provider readiness checks."""
 import importlib.util
 import json
 import math
 import os
+import re
 import time
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
+DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+
+def gemini_model():
+    model = os.getenv('GEMINI_MODEL', DEFAULT_GEMINI_MODEL).strip().removeprefix('models/')
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', model):
+        raise ValueError('GEMINI_MODEL must be a model ID, not a URL or path.')
+    return model
+
 class RuntimeUnavailable(RuntimeError):
     pass
 
 def validate_configuration():
-    options = {'EMBEDDING_BACKEND': ('lexical', 'ollama'), 'GENERATION_BACKEND': ('extractive', 'ollama'),
+    options = {'EMBEDDING_BACKEND': ('lexical', 'ollama'), 'GENERATION_BACKEND': ('extractive', 'ollama', 'gemini'),
                'VECTOR_BACKEND': ('sql', 'chroma'), 'OCR_BACKEND': ('disabled', 'paddle')}
     defaults = {'EMBEDDING_BACKEND': 'lexical', 'GENERATION_BACKEND': 'extractive', 'VECTOR_BACKEND': 'sql', 'OCR_BACKEND': 'disabled'}
     for key, values in options.items():
         if os.getenv(key, defaults[key]) not in values:
             raise ValueError(f'{key} must be one of {", ".join(values)}.')
+    if os.getenv('GENERATION_BACKEND', 'extractive') == 'gemini':
+        gemini_model()
+        timeout = float(os.getenv('GEMINI_REQUEST_TIMEOUT', '45'))
+        if not math.isfinite(timeout) or not 0 < timeout <= 120:
+            raise ValueError('GEMINI_REQUEST_TIMEOUT must be greater than zero and at most 120 seconds.')
+        output = int(os.getenv('GEMINI_MAX_OUTPUT_TOKENS', '2048'))
+        if not 64 <= output <= 4096:
+            raise ValueError('GEMINI_MAX_OUTPUT_TOKENS must be between 64 and 4096.')
     if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma' and os.getenv('EMBEDDING_BACKEND', 'lexical') != 'ollama':
         raise ValueError('Chroma requires EMBEDDING_BACKEND=ollama. Reindex after enabling embeddings.')
     if os.getenv('OCR_ENABLE_MKLDNN', 'false').lower() not in ('true', 'false'):
@@ -78,6 +95,10 @@ def runtime_readiness():
                            for key, model in needed.items()})
         except RuntimeUnavailable:
             checks.update({key: {'ready': False, 'model': model, 'detail': 'Local model service is unreachable.'} for key, model in needed.items()})
+    if generation == 'gemini':
+        configured = bool(os.getenv('GEMINI_API_KEY', '').strip())
+        checks['generation'] = {'ready': configured, 'provider': 'gemini', 'model': gemini_model(),
+            'detail': 'Gemini key configured; remote access and quota are not probed.' if configured else 'Set GEMINI_API_KEY in the AI service environment.'}
     if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma':
         available = importlib.util.find_spec('chromadb') is not None
         checks['vectors'] = {'ready': available, 'detail': 'Chroma package installed.' if available else 'Install the optional Chroma package.'}
@@ -85,7 +106,7 @@ def runtime_readiness():
         available = importlib.util.find_spec('paddleocr') is not None and importlib.util.find_spec('paddle') is not None
         checks['ocr'] = {'ready': available, 'detail': 'OCR packages installed; model execution is not probed.' if available else 'Install PaddleOCR and its PaddlePaddle runtime.'}
     return {'ready': all(check['ready'] for check in checks.values()), 'checks': checks,
-            'probe': 'availability-only; use the model check --probe command to verify inference'}
+            'probe': 'configuration/availability only; use the selected provider probe to verify inference'}
 
 def pull_model(model, report=print):
     req = Request(endpoint('/api/pull'), data=json.dumps({'model': model, 'stream': True}).encode(), headers={'Content-Type': 'application/json'})

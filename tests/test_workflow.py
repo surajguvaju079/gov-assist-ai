@@ -352,4 +352,27 @@ class Workflow(unittest.TestCase):
         finally:
             self.admin.delete(f'/documents/{document_id}')
 
+    def test_gemini_api_contract_and_no_evidence_guard(self):
+        with patch.dict(os.environ, {'GENERATION_BACKEND':'gemini','GEMINI_API_KEY':'fake-unit-key','GEMINI_MODEL':'gemini-3.8-flash'}):
+            with patch('govassist.pipeline.gemini_generate',return_value='The synthetic process starts with pre-enrollment [1].') as model:
+                result=self.client.post('/query',json={'question':'passport enrollment','language':'en'})
+                self.assertEqual(result.status_code,200)
+                self.assertEqual(result.json()['mode'],'rag')
+                self.assertEqual(result.json()['generation_backend'],'gemini')
+                self.assertEqual(result.json()['sources'][0]['page'],2)
+                self.assertNotIn('fake-unit-key',result.text)
+                self.assertIn('passport',model.call_args.args[1])
+                model.reset_mock()
+                result=self.client.post('/query',json={'question':'astronomy Jupiter moons','language':'en'})
+                self.assertEqual(result.json()['mode'],'no-evidence')
+                model.assert_not_called()
+            with patch('govassist.pipeline.gemini_generate',return_value='Incorrect citation [99].'):
+                result=self.client.post('/query',json={'question':'passport enrollment','language':'en'})
+                self.assertEqual(result.json()['mode'],'extractive')
+                self.assertTrue(result.json()['sources'])
+            with patch.dict(os.environ,{'GEMINI_API_KEY':''}):
+                status=self.client.get('/readiness')
+                self.assertEqual(status.status_code,503)
+                self.assertFalse(status.json()['checks']['generation']['ready'])
+
 if __name__=='__main__': unittest.main()

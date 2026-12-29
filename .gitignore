@@ -4,3 +4,7 @@ __pycache__/
 .env
 .data/
 .pytest_cache/
+
+# Private environment variants and atomic API-key setup files.
+.env.*
+!.env.example

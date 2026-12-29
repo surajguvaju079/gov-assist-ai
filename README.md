@@ -141,3 +141,43 @@ GPU/other-platform installations require the appropriate Paddle runtime. Keep mo
 The lexical baseline uses Unicode-aware words and small bilingual concept/suffix rules. It retrieves exact sentences or numbered sections from saved page snapshots, rather than returning a whole mixed-topic chunk. Distinguishing section headings keep groups such as Nepali and Indian citizens apart. Results retain real document/page/chunk citations, and multiple sections from one page can be returned. Unsupported queries with no matching evidence return `no-evidence`; requests for absent fee/deadline/duration/age information are rejected conservatively. Existing indexes with page snapshots do not need reindexing for this retrieval change.
 
 This remains a limited lexical/extractive mode: excerpts preserve original OCR mistakes, they are not translated, and the system does not synthesize a fluent answer without a configured generation model. Semantic embeddings/generation remain separate optional runtime choices.
+
+## Gemini generation now, Ollama later
+
+Set these only in `gov-assist-ai/.env` (or its deployment environment):
+
+```dotenv
+GENERATION_BACKEND=gemini
+GEMINI_API_KEY=
+GEMINI_MODEL=gemini-3.8-flash
+GEMINI_REQUEST_TIMEOUT=45
+GEMINI_MAX_OUTPUT_TOKENS=2048
+EMBEDDING_BACKEND=lexical
+```
+
+The default model ID follows [Google's stable Gemini 3.8 Flash documentation](https://aistudio.google.com/docs/models/gemini-3.8-flash); set `GEMINI_MODEL` to a model supported by your API project if necessary. The adapter uses the [generateContent REST endpoint](https://aistudio.google.com/api-reference/generate-content/generate-content), so no additional Python SDK is required.
+
+Create a key in [Google AI Studio](https://aistudio.google.com/apikey). From `gov-assist-ai`, save it privately through an interactive terminal:
+
+```bash
+.venv/bin/python -m govassist.gemini --configure
+set -a
+source .env
+set +a
+.venv/bin/python -m govassist.gemini --probe
+```
+
+`--configure` asks for the key without echoing it, atomically updates `.env` with mode 0600, and preserves database/OCR/Ollama settings. `--probe` makes one real, quota-consuming request using synthetic evidence only; it checks generation and citation handling. Neither command prints the key. Stop/restart the existing AI server after exporting `.env`; a running process does not reload changed environment variables automatically. No document reindex is needed when changing generation providers.
+
+Only the question, selected evidence excerpts, document titles/page references and generation instructions are sent to Google. Original PDFs, account records, session cookies and conversation history are not included. Quota/billing and data handling follow your project's [Gemini pricing](https://aistudio.google.com/docs/pricing) and [service terms](https://aistudio.google.com/docs/terms). Keep credentials server-side; the frontend and NestJS do not need the Gemini key.
+
+With no evidence, the AI returns `no-evidence` without contacting Gemini. A successful generated response uses `mode: rag`, retains the original sources, and includes `generation_backend`/`generation_model`. Missing credentials, quota/auth/model errors, blocked or truncated responses, and invalid citation IDs fall back to labelled original excerpts. `/readiness` reports a missing key as not ready; a configured key is not proof of valid remote access or available quota. Citation validation checks identifiers, not whether every generated claim follows from the evidence.
+
+To switch back to local generation later:
+
+```dotenv
+GENERATION_BACKEND=ollama
+GENERATION_MODEL=qwen2.5:1.5b
+```
+
+Start Ollama, install the configured model, and restart the AI service. `python -m govassist.models check`/`pull` now considers only selected Ollama backends and does not require local models when using lexical retrieval plus Gemini. Embeddings remain independently configurable; enabling semantic embeddings requires reindexing, while changing only the generator does not.
