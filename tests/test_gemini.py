@@ -2,6 +2,8 @@
 import io
 import json
 import os
+import socket
+import ssl
 import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
@@ -91,6 +93,20 @@ class Gemini(unittest.TestCase):
         with patch('govassist.gemini.build_opener') as opener:
             with self.assertRaises(RuntimeUnavailable):generate('system','x'*48001)
             opener.assert_not_called()
+
+    def test_transport_failures_are_distinguishable_without_exposing_details(self):
+        failures = [(TimeoutError('private-detail'), 'timed out'),
+                    (URLError(TimeoutError('private-detail')), 'timed out'),
+                    (URLError(socket.gaierror('private-detail')), 'hostname lookup'),
+                    (URLError(ssl.SSLError('private-detail')), 'TLS connection'),
+                    (ConnectionResetError('private-detail'), 'connection failed')]
+        for error, expected in failures:
+            with self.subTest(expected=expected), patch('govassist.gemini.build_opener') as opener:
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(RuntimeUnavailable) as caught:
+                    generate('system', 'prompt')
+                self.assertIn(expected, str(caught.exception))
+                self.assertNotIn('private-detail', str(caught.exception))
 
     def test_shared_answer_contract_uses_gemini_with_citations_and_falls_back(self):
         from govassist.pipeline import answer

@@ -10,6 +10,11 @@ NOTICE = (
 )
 NEPALI = 'नेपाली नागरिकहरूका लागि आवश्यक पर्ने कागजातहरू के-के हुन्?'
 INDIAN = 'भारतीय नागरिकका लागि कुन-कुन परिचय खुल्ने कागजात उल्लेख गरिएको छ?'
+APPOINTMENT_NOTICE = (
+    'काल्पनिक परीक्षणका लागि राहदानी विभागको सूचना। '
+    'तपाईंको आवेदन फारामको तल्लोभागको दायाँप्टि फाराम रुजु गराउने मिति र समय उल्लेख गरिएको हुन्छ। '
+    'सेवाग्राहीहरूलाई फाराममा उल्लिखित मिति र समयमा मात्र विभागमा उपस्थित हुन अनुरोध छ।'
+)
 
 class Relevance(unittest.TestCase):
     def ranked(self, question, text=NOTICE):
@@ -53,5 +58,51 @@ class Relevance(unittest.TestCase):
     def test_english_questions_use_the_same_source_groups(self):
         self.assertIn('अल्फा', self.ranked('Which documents are required for Nepali citizens?')[0][1].text)
         self.assertIn('बिटा', self.ranked('Which identity documents are mentioned for Indian citizens?')[0][1].text)
+
+    def test_english_passport_notice_question_retrieves_nepali_reason(self):
+        notice = ('काल्पनिक परीक्षण: राहदानी विभाग '
+                  'राहदानी आवेदनको माग उच्च भएको अवस्थालाई मध्यनजर गर्दै दैनिक आवेदन फाराम खुलाइएको छ। '
+                  'फाराममा उल्लेख गरिएको मिति र समयमा मात्र विभागमा उपस्थित हुनुहोस्।')
+        question = 'Why did the Passport Department increase the number of application slots?'
+        results = self.ranked(question, notice)
+        self.assertTrue(results)
+        self.assertIn('माग उच्च', results[0][1].text)
+        self.assertEqual(notice[results[0][1].start:results[0][1].end], results[0][1].text)
+        self.assertEqual([span.text for _, span, _ in results],
+                         [span.text for _, span, _ in self.ranked('- ' + question, notice)])
+        for unsupported in ['How much is the passport application fee?',
+                            'What is the passport application duration?',
+                            'Why did Jupiter acquire additional moons?']:
+            with self.subTest(question=unsupported):
+                self.assertEqual(self.ranked(unsupported, notice), [])
+
+    def test_appointment_location_questions_include_printed_field_position(self):
+        questions = ['Where can applicants find their appointment date and time?',
+                     'Where can applicants find their passports appointment date and time?',
+                     'फाराममा मिति र समय कहाँ उल्लेख गरिएको हुन्छ?']
+        for question in questions:
+            with self.subTest(question=question):
+                results = self.ranked(question, APPOINTMENT_NOTICE)
+                self.assertTrue(results)
+                self.assertIn('दायाँप्टि', results[0][1].text)
+                for _, span, _ in results:
+                    self.assertEqual(APPOINTMENT_NOTICE[span.start:span.end], span.text)
+
+    def test_visit_permission_retrieves_time_restriction(self):
+        for question in ['Can applicants of passports visit the department at any time?',
+                         'Can applicants visit the department at any time?',
+                         'सेवाग्राहीहरू विभागमा कहिले उपस्थित हुनुपर्छ?']:
+            with self.subTest(question=question):
+                results = self.ranked(question, APPOINTMENT_NOTICE)
+                self.assertTrue(results)
+                self.assertIn('समयमा मात्र', results[0][1].text)
+
+    def test_appointment_words_do_not_invent_missing_fees_or_duration(self):
+        for question in ['What is the passport appointment fee?',
+                         'What is the appointment duration?',
+                         'What is the appointment deadline?',
+                         'Where can applicants find their bank account password?']:
+            with self.subTest(question=question):
+                self.assertEqual(self.ranked(question, APPOINTMENT_NOTICE), [])
 
 if __name__ == '__main__': unittest.main()

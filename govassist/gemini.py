@@ -4,6 +4,8 @@ import getpass
 import json
 import os
 import shlex
+import socket
+import ssl
 import sys
 import tempfile
 from pathlib import Path
@@ -67,10 +69,22 @@ def generate(system, prompt):
                   404: 'The configured Gemini model is unavailable for this API key.',
                   429: 'Gemini rate limit or quota exceeded.'}.get(error.code, 'Gemini service unavailable.')
         # Do not propagate provider error bodies, request headers or credentials.
+        status = error.code
         error.close()
+        raise RuntimeUnavailable(f'{detail} (HTTP {status})') from None
+    except (TimeoutError, URLError, OSError) as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        if isinstance(reason, TimeoutError):
+            detail = 'Gemini request timed out. Check connectivity and GEMINI_REQUEST_TIMEOUT.'
+        elif isinstance(reason, socket.gaierror):
+            detail = 'Gemini hostname lookup failed. Check the AI server DNS and internet connection.'
+        elif isinstance(reason, ssl.SSLError):
+            detail = 'Gemini TLS connection failed. Check the AI server certificate trust and proxy configuration.'
+        else:
+            detail = 'Gemini connection failed. Check the AI server internet connection and proxy configuration.'
         raise RuntimeUnavailable(detail) from None
-    except (URLError, OSError, ValueError, TypeError, KeyError, AttributeError):
-        raise RuntimeUnavailable('Gemini request failed or returned an invalid response.') from None
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise RuntimeUnavailable('Gemini returned an invalid response or request configuration is invalid.') from None
 
 
 
@@ -120,6 +134,9 @@ def main():
                          'page':1, 'excerpt':'SYNTHETIC TEST ONLY: the verification code is 42.', 'score':1,
                          'source_url':'https://example.gov.np/synthetic-test', 'document_url':'/synthetic-test'}]
             result = answer('What is the verification code?', 'en', evidence, 'lexical')
+            if result['mode'] != 'rag':
+                # The pipeline warning contains only our sanitized adapter errors.
+                raise RuntimeUnavailable('Gemini probe failed. ' + result['warning'])
             if result['mode'] != 'rag' or '42' not in result['answer'] or '[1]' not in result['answer']:
                 raise RuntimeUnavailable('Gemini generation/citation probe failed. Check configuration, quota and model access.')
             print(json.dumps({'provider':'gemini', 'model':model, 'generation_probe':'passed',

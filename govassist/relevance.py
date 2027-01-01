@@ -6,10 +6,26 @@ from collections import Counter
 from dataclasses import dataclass
 
 STOP = set('a an the is are how what where when do does i my to for of and in on can me please tell about this that which required require mentioned needed should carry information'.split())
+STOP.update('why did was were has have had be been being'.split())
+STOP.update('their your our find at any'.split())
 STOP.update('के कुन कसरी कहाँ कहिले कति किन को हो हुन् हुन छ छन् थियो थिए लागि बारे सम्बन्धी अनुसार उल्लेख गरिएको गरिएका आवश्यक पर्ने पर्छ पर्दछ चाहिने केके साथमा खुल्ने खुलने हक हकमा बताउनु भन्नुहोस् दिनुहोस् कृपया तथा वा र एवम्'.split())
 SUFFIXES = sorted({'हरूका', 'हरुको', 'हरूको', 'हरूलाई', 'हरुलाई', 'हरुका', 'हरूमा', 'हरुमा', 'हरू', 'हरु', 'लाई', 'बाट', 'सँग', 'का', 'को', 'की', 'मा', 'ले'}, key=len, reverse=True)
 ALIASES = {
     'passport': {'passport', 'passports', 'राहदानी', 'पासपोर्ट'},
+    'department': {'department', 'departments', 'विभाग'},
+    'application': {'application', 'applications', 'आवेदन'},
+    'form': {'form', 'forms', 'फाराम', 'फर्म'},
+    'demand': {'demand', 'माग'},
+    'increase': {'increase', 'increased', 'increasing', 'वृद्धि', 'बढाइएको', 'बढाएको', 'बढाउनु'},
+    'applicant': {'applicant', 'applicants', 'आवेदक', 'सेवाग्राही'},
+    'appointment': {'appointment', 'appointments', 'अपोइन्टमेन्ट'},
+    'date': {'date', 'dates', 'मिति'},
+    'time': {'time', 'times', 'समय'},
+    'visit': {'visit', 'visits', 'attend', 'attending', 'उपस्थित'},
+    'bottom': {'bottom', 'तल्लो', 'तल्लोभाग'},
+    'right': {'right', 'दायाँ', 'दायाँपट्टि', 'दायाँप्टि'},
+    'left': {'left', 'बायाँ', 'बायाँपट्टि'},
+    'top': {'top', 'माथिल्लो', 'माथिल्लोभाग'},
     'citizenship': {'citizenship', 'नागरिकता'},
     'citizen': {'citizen', 'citizens', 'नागरिक'},
     'identity': {'identity', 'identification', 'परिचय', 'परिचयपत्र', 'पहिचान'},
@@ -130,6 +146,12 @@ def rank_spans(question, candidates, limit):
     total = len(candidates)
     idf = {term: math.log(1 + (total - frequencies[term] + 0.5) / (frequencies[term] + 0.5)) for term in query}
     requested_fields = query & {'fee', 'deadline', 'duration', 'age'}
+    # A location question about printed date/time fields needs the sentence
+    # describing their position, rather than only the attendance instruction.
+    field_location = bool({'where', 'कहाँ'} & set(words(question))) and bool(query & {'date', 'time'})
+    location_spans = {span for (span, _), count in zip(candidates, counts)
+                      if field_location and (query & {'date', 'time'}).issubset(count)
+                      and {'bottom', 'top', 'right', 'left'} & count.keys()}
     scores = []
     for index, ((span, metadata), count) in enumerate(zip(candidates, counts)):
         if anchors and not (headers[index] & anchors):
@@ -143,7 +165,7 @@ def rank_spans(question, candidates, limit):
         score = sum(idf[term] * min(count[term], 2) for term in matched) * coverage / (1 + 0.015 * len(count))
         if score > 0:
             scores.append((score, span, metadata))
-    scores.sort(key=lambda item: item[0], reverse=True)
+    scores.sort(key=lambda item: (item[1] in location_spans, item[0]), reverse=True)
     if not scores:
         return []
     return [item for item in scores if item[0] >= scores[0][0] * 0.55][:limit]
