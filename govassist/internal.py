@@ -87,8 +87,8 @@ def index(document_id: str, body: IndexRequest, db: Session = Depends(get_db)):
             # Ordinary reindex jobs never enable this path.
             snapshots = db.scalar(select(func.count()).select_from(DocumentPage).where(DocumentPage.document_id == document_id))
             chunks = list(db.scalars(select(Chunk).where(Chunk.document_id == document_id)))
-            from .pipeline import EMBEDDING_MODEL
-            compatible = os.getenv('EMBEDDING_BACKEND', 'lexical') != 'ollama' or all(c.embedding and c.embedding_model == EMBEDDING_MODEL for c in chunks)
+            from .embeddings import embedding_identity
+            compatible = os.getenv('EMBEDDING_BACKEND', 'lexical') not in ('ollama', 'gemini') or all(c.embedding and c.embedding_model == embedding_identity() for c in chunks)
             if snapshots == document.page_count and document.page_count > 0 and chunks and len(chunks) == document.chunk_count and compatible:
                 document.title, document.source_url, document.department, document.language = body.title, body.source_url, body.department, body.language
                 db.add(IndexReceipt(document_id=document_id, version=body.version))

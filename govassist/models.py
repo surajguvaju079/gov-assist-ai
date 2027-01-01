@@ -21,6 +21,8 @@ def main():
             print('No Ollama models are required by the selected backends.')
             if os.getenv('GENERATION_BACKEND') == 'gemini':
                 print('Use python -m govassist.gemini --probe to verify Gemini generation.')
+            if os.getenv('EMBEDDING_BACKEND') == 'gemini':
+                print('Use python -m govassist.embeddings probe to verify multilingual embeddings.')
             return
         installed = wait_for_runtime(args.wait)
         if args.action == 'pull':

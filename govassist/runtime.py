@@ -9,7 +9,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
-DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash'
+DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite'
 
 def gemini_model():
     model = os.getenv('GEMINI_MODEL', DEFAULT_GEMINI_MODEL).strip().removeprefix('models/')
@@ -21,7 +21,7 @@ class RuntimeUnavailable(RuntimeError):
     pass
 
 def validate_configuration():
-    options = {'EMBEDDING_BACKEND': ('lexical', 'ollama'), 'GENERATION_BACKEND': ('extractive', 'ollama', 'gemini'),
+    options = {'EMBEDDING_BACKEND': ('lexical', 'ollama', 'gemini'), 'GENERATION_BACKEND': ('extractive', 'ollama', 'gemini'),
                'VECTOR_BACKEND': ('sql', 'chroma'), 'OCR_BACKEND': ('disabled', 'paddle')}
     defaults = {'EMBEDDING_BACKEND': 'lexical', 'GENERATION_BACKEND': 'extractive', 'VECTOR_BACKEND': 'sql', 'OCR_BACKEND': 'disabled'}
     for key, values in options.items():
@@ -35,8 +35,19 @@ def validate_configuration():
         output = int(os.getenv('GEMINI_MAX_OUTPUT_TOKENS', '2048'))
         if not 64 <= output <= 4096:
             raise ValueError('GEMINI_MAX_OUTPUT_TOKENS must be between 64 and 4096.')
-    if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma' and os.getenv('EMBEDDING_BACKEND', 'lexical') != 'ollama':
-        raise ValueError('Chroma requires EMBEDDING_BACKEND=ollama. Reindex after enabling embeddings.')
+    if os.getenv('EMBEDDING_BACKEND') == 'gemini':
+        from .embeddings import embedding_model
+        embedding_model()
+        if int(os.getenv('EMBEDDING_DIMENSIONS', '768')) not in (768, 1536, 3072):
+            raise ValueError('EMBEDDING_DIMENSIONS must be 768, 1536 or 3072.')
+        timeout = float(os.getenv('GEMINI_EMBEDDING_TIMEOUT', '20'))
+        if not math.isfinite(timeout) or not 0 < timeout <= 60:
+            raise ValueError('GEMINI_EMBEDDING_TIMEOUT must be greater than zero and at most 60 seconds.')
+    score = float(os.getenv('SEMANTIC_MIN_SCORE', '0.45'))
+    if not math.isfinite(score) or not 0 <= score <= 1:
+        raise ValueError('SEMANTIC_MIN_SCORE must be between zero and one.')
+    if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma' and os.getenv('EMBEDDING_BACKEND', 'lexical') not in ('ollama', 'gemini'):
+        raise ValueError('Chroma requires a semantic embedding backend. Reindex after enabling embeddings.')
     if os.getenv('OCR_ENABLE_MKLDNN', 'false').lower() not in ('true', 'false'):
         raise ValueError('OCR_ENABLE_MKLDNN must be true or false.')
     threads = int(os.getenv('OCR_CPU_THREADS', '2'))
@@ -99,6 +110,11 @@ def runtime_readiness():
         configured = bool(os.getenv('GEMINI_API_KEY', '').strip())
         checks['generation'] = {'ready': configured, 'provider': 'gemini', 'model': gemini_model(),
             'detail': 'Gemini key configured; remote access and quota are not probed.' if configured else 'Set GEMINI_API_KEY in the AI service environment.'}
+    if embedding == 'gemini':
+        from .embeddings import embedding_identity
+        configured = bool(os.getenv('GEMINI_API_KEY', '').strip())
+        checks['embeddings'] = {'ready': configured, 'provider': 'gemini', 'model': embedding_identity(),
+            'detail': 'Gemini embedding key configured; remote access and quota are not probed.' if configured else 'Set GEMINI_API_KEY in the AI service environment.'}
     if os.getenv('VECTOR_BACKEND', 'sql') == 'chroma':
         available = importlib.util.find_spec('chromadb') is not None
         checks['vectors'] = {'ready': available, 'detail': 'Chroma package installed.' if available else 'Install the optional Chroma package.'}

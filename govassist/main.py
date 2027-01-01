@@ -17,8 +17,9 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from .database import DATA_DIR, Chunk, Document, DocumentPage, LoginSession, QueryRecord, SessionLocal, User, get_db, init_db
 from .security import COOKIE, create_session, digest, hash_password, optional_user, public_user, require_admin, require_user, verify_password
-from .pipeline import answer, index_document, retrieve, setting, EMBEDDING_MODEL
+from .pipeline import answer, index_document, retrieve, setting
 from .runtime import runtime_readiness, validate_configuration
+from .embeddings import embedding_identity
 
 @asynccontextmanager
 async def lifespan(app):
@@ -104,8 +105,8 @@ def readiness(response: Response, db: Session = Depends(get_db)):
     result = runtime_readiness()
     searchable = select(func.count(Chunk.id)).join(Document).where(Document.status.in_(['ready', 'partial_ocr']))
     count = db.scalar(searchable)
-    semantic = setting('EMBEDDING_BACKEND', 'lexical') == 'ollama'
-    compatible = db.scalar(searchable.where(Chunk.embedding.is_not(None), Chunk.embedding != '', Chunk.embedding_model == EMBEDDING_MODEL))
+    semantic = setting('EMBEDDING_BACKEND', 'lexical') in ('ollama', 'gemini')
+    compatible = db.scalar(searchable.where(Chunk.embedding.is_not(None), Chunk.embedding != '', Chunk.embedding_model == embedding_identity()))
     missing = count - compatible if semantic else 0
     result['corpus'] = {'chunks': count, 'compatible_embeddings': compatible,
                         'reindex_required': missing, 'empty': count == 0}

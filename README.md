@@ -65,8 +65,8 @@ Passwords use salted scrypt. Random session tokens are stored only as SHA-256 di
 3. pypdf extracts text per PDF page. Encrypted PDFs or processing errors become failed. Pages shorter than 20 characters are treated as requiring OCR or lacking useful text.
 4. Optional PaddleOCR predicts PDF pages and supplies `rec_texts` for pages with little text. Otherwise the document is `needs_ocr` or `partial_ocr`; searchable digital pages remain available in partial documents.
 5. Unicode-normalized text is split into overlapping ~900-character chunks within each page. Page numbers are never guessed from chunk offsets.
-6. Default lexical ranking uses term overlap / inverse document frequency with a small English/Nepali glossary. It returns original passages, not an invented answer or translation.
-7. With `EMBEDDING_BACKEND=ollama`, `/api/embed` generates BGE-M3 vectors. SQL stores vectors and model identity. Optional `VECTOR_BACKEND=chroma` stores/searches the same vectors in a persistent Chroma collection.
+6. The recommended configuration uses `EMBEDDING_BACKEND=gemini` for multilingual semantic retrieval. Passage vectors and model/dimension identities live in the AI database. Questions use query embeddings; retrieval returns original text with document/page/chunk references. This path does not call the bilingual dictionary. `lexical` remains a keyless development baseline.
+7. `EMBEDDING_BACKEND=ollama` remains available for local BGE-M3 embeddings. SQL stores/searches vectors; optional `VECTOR_BACKEND=chroma` uses a collection isolated by embedding identity. Changing embedding providers/models requires a backfill or reindex.
 8. With `GENERATION_BACKEND=ollama`, `/api/chat` asks local Qwen for a grounded response in the selected language. Invalid citation IDs or model failure fall back to source excerpts. Citation validation checks identifier integrity, not factual entailment.
 
 Install Ollama separately and pull `bge-m3` and `qwen2.5:1.5b`. Configure the exported variables in `.env.example`, restart, and reindex. `requirements-models.txt` lists optional Python packages. PaddlePaddle itself must be installed using the hardware-specific official instructions; neither OCR nor LLM weights are downloaded automatically.
@@ -136,6 +136,43 @@ The optional `requirements-ocr.lock.txt` captures the Python 3.12/Linux CPU envi
 GPU/other-platform installations require the appropriate Paddle runtime. Keep model weights cached on persistent storage, and keep `OCR_ENABLE_MKLDNN=false` for the observed CPU compatibility issue. This does not enable OCR automatically: export `OCR_BACKEND=paddle`, `OCR_LANGUAGE=ne` and the remaining `.env` settings when launching the service.
 
 
+## Multilingual semantic retrieval
+
+Configure the AI service only; the NestJS and frontend contracts are unchanged:
+
+```dotenv
+EMBEDDING_BACKEND=gemini
+EMBEDDING_MODEL=gemini-embedding-001
+EMBEDDING_DIMENSIONS=768
+GEMINI_EMBEDDING_TIMEOUT=20
+SEMANTIC_MIN_SCORE=0.45
+VECTOR_BACKEND=sql
+GENERATION_BACKEND=gemini
+GEMINI_MODEL=gemini-3.5-flash-lite
+```
+
+Reuse the server-side `GEMINI_API_KEY`. The [Gemini text embedding model](https://aistudio.google.com/docs/embeddings) places multilingual text into one vector space. English questions can therefore retrieve Nepali evidence (and vice versa) without dictionary expansion or translating the stored source. Answer language is still controlled by the request's `language` field; language detection/translation of OCR snapshots is not added.
+
+New uploads embed each extracted chunk with `RETRIEVAL_DOCUMENT` and the document title. Questions use `RETRIEVAL_QUERY`. The AI database stores normalized vectors together with a provider/model/dimension/task-version identity. SQL cosine search considers only the backend-supplied ready-document allowlist, applies `SEMANTIC_MIN_SCORE`, and returns the original chunk text and citation references. Distinct chunks from one page can both contribute. This path does not call `relevance.rank_spans` or its dictionary.
+
+After exporting `.env`, verify inference and convert existing indexes explicitly:
+
+```bash
+set -a
+source .env
+set +a
+python -m govassist.embeddings probe
+python -m govassist.embeddings backfill
+```
+
+The probe makes live requests using synthetic English/Nepali inputs. Backfill sends extracted chunk text and titles to Google and consumes embedding quota. It leaves PDFs, OCR snapshots, chunk IDs, document publication states, page references and backend job/version records intact. Network calls happen outside database transactions; vectors are committed per document only after all its batches succeed and the source/index snapshot is verified unchanged. Re-running skips already compatible chunks. Completed documents remain converted if a later document fails; rerun to resume. Back up the AI database before a provider/model change.
+
+Stop/restart the AI process after changing environment variables. Corpus readiness reports how many chunks lack compatible embeddings and returns 503 until backfill/reindex completes. Search fails explicitly for an incomplete scoped index; it does not silently switch back to dictionary retrieval. Changing model/dimensions requires backfill/reindex. For local embeddings later, set `EMBEDDING_BACKEND=ollama`, `EMBEDDING_MODEL=bge-m3`, start that model, and backfill; generation can remain Gemini or move separately.
+
+Semantic similarity establishes relevance, not factual support. A related notice may not state the requested fee or deadline. The generator is instructed to return an explicit abstention marker for insufficient evidence; that is rendered as `mode: no-evidence`, without fabricated details. Other model/transport/citation failures keep the existing labelled source-excerpt fallback. These checks do not prove factual entailment, and OCR mistakes remain in the source. The 0.45 score cutoff is a starting configuration, not a calibrated confidence probability; evaluate it against a representative Nepali/English question set as the library grows.
+
+SQL retrieval still scans the allowed candidate vectors in Python. This MVP does not implement an ANN index or benchmark large-corpus scalability. A later pgvector/vector-store deployment can replace that search implementation while preserving the same storage/authentication boundaries.
+
 ## Question-specific extractive baseline
 
 The lexical baseline uses Unicode-aware words and small bilingual concept/suffix rules. It retrieves exact sentences or numbered sections from saved page snapshots, rather than returning a whole mixed-topic chunk. Distinguishing section headings keep groups such as Nepali and Indian citizens apart. Results retain real document/page/chunk citations, and multiple sections from one page can be returned. Unsupported queries with no matching evidence return `no-evidence`; requests for absent fee/deadline/duration/age information are rejected conservatively. Existing indexes with page snapshots do not need reindexing for this retrieval change.
@@ -149,13 +186,13 @@ Set these only in `gov-assist-ai/.env` (or its deployment environment):
 ```dotenv
 GENERATION_BACKEND=gemini
 GEMINI_API_KEY=
-GEMINI_MODEL=gemini-3.8-flash
+GEMINI_MODEL=gemini-3.5-flash-lite
 GEMINI_REQUEST_TIMEOUT=45
 GEMINI_MAX_OUTPUT_TOKENS=2048
 EMBEDDING_BACKEND=lexical
 ```
 
-The default model ID follows [Google's stable Gemini 3.8 Flash documentation](https://aistudio.google.com/docs/models/gemini-3.8-flash); set `GEMINI_MODEL` to a model supported by your API project if necessary. The adapter uses the [generateContent REST endpoint](https://aistudio.google.com/api-reference/generate-content/generate-content), so no additional Python SDK is required.
+The current generator is [Gemini 3.5 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.5-flash-lite); set `GEMINI_MODEL` to a model supported by your API project if necessary. The adapter uses the [generateContent REST endpoint](https://aistudio.google.com/api-reference/generate-content/generate-content), so no additional Python SDK is required. This generation-only example retains lexical retrieval; use the multilingual configuration below for semantic search.
 
 Create a key in [Google AI Studio](https://aistudio.google.com/apikey). From `gov-assist-ai`, save it privately through an interactive terminal:
 
@@ -169,9 +206,9 @@ set +a
 
 `--configure` asks for the key without echoing it, atomically updates `.env` with mode 0600, and preserves database/OCR/Ollama settings. `--probe` makes one real, quota-consuming request using synthetic evidence only; it checks generation and citation handling. Neither command prints the key. Stop/restart the existing AI server after exporting `.env`; a running process does not reload changed environment variables automatically. No document reindex is needed when changing generation providers.
 
-Only the question, selected evidence excerpts, document titles/page references and generation instructions are sent to Google. Original PDFs, account records, session cookies and conversation history are not included. Quota/billing and data handling follow your project's [Gemini pricing](https://aistudio.google.com/docs/pricing) and [service terms](https://aistudio.google.com/docs/terms). Keep credentials server-side; the frontend and NestJS do not need the Gemini key.
+Generation sends the question, selected evidence excerpts, document titles/page references and generation instructions to Google. With Gemini embeddings enabled, indexing/backfill also sends extracted passage text and document titles, and retrieval sends each search question for embedding. Original PDFs, account records, session cookies and conversation history are not included. Quota/billing and data handling follow your project's [Gemini pricing](https://aistudio.google.com/docs/pricing) and [service terms](https://aistudio.google.com/docs/terms). Keep credentials server-side; the frontend and NestJS do not need the Gemini key.
 
-With no evidence, the AI returns `no-evidence` without contacting Gemini. A successful generated response uses `mode: rag`, retains the original sources, and includes `generation_backend`/`generation_model`. Missing credentials, quota/auth/model errors, blocked or truncated responses, and invalid citation IDs fall back to labelled original excerpts. `/readiness` reports a missing key as not ready; a configured key is not proof of valid remote access or available quota. Citation validation checks identifiers, not whether every generated claim follows from the evidence.
+With no retrieved evidence, the AI returns `no-evidence` without calling the generator. Semantic retrieval may already have called the embedding provider. A successful generated response uses `mode: rag`, retains the original sources, and includes `generation_backend`/`generation_model`. Missing credentials, quota/auth/model errors, blocked or truncated responses, and invalid citation IDs fall back to labelled original excerpts. `/readiness` reports a missing key as not ready; a configured key is not proof of valid remote access or available quota. Citation validation checks identifiers, not whether every generated claim follows from the evidence.
 
 To switch back to local generation later:
 
